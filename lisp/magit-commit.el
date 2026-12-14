@@ -448,50 +448,56 @@ Like `magit-commit-squash' but also run a \"--autofixup\" rebase."
         nil branches))))
 
 (defun magit-commit-assert (args &optional nopatch strict)
-  (cond
-    (nopatch (or args (list "--")))
-    ((or (magit-anything-staged-p)
-         (and (magit-anything-unstaged-p)
-              ;; ^ Everything of nothing is still nothing.
-              (member "--all" args))
-         (and (not strict)
-              ;; ^ For amend variants that don't make sense otherwise.
-              (or (member "--amend" args)
-                  (member "--allow-empty" args)
-                  (member "--reset-author" args)
-                  (member "--signoff" args)
-                  (transient-arg-value "--author=" args)
-                  (transient-arg-value "--date=" args))))
-     (or args (list "--")))
-    ((and (magit-rebase-in-progress-p)
-          (not (magit-anything-unstaged-p))
-          (y-or-n-p "Nothing staged.  Continue in-progress rebase? "))
-     (setq this-command #'magit-rebase-continue)
-     (magit-run-git-sequencer "rebase" "--continue")
-     nil)
-    ((file-exists-p (expand-file-name "MERGE_MSG" (magit-gitdir)))
-     (cond ((magit-anything-unmerged-p)
-            (user-error "Unresolved conflicts"))
-           ((and (magit-anything-unstaged-p)
-                 (not (y-or-n-p
-                       "Proceed with merge despite unstaged changes? ")))
-            (user-error "Abort"))
-           ((or args (list "--")))))
-    ((not (magit-anything-unstaged-p))
-     (user-error "Nothing staged (or unstaged)"))
-    (magit-commit-ask-to-stage
-     (when (eq magit-commit-ask-to-stage 'verbose)
-       (apply #'magit-diff-unstaged (magit-diff-arguments)))
-     (prog1 (when (or (eq magit-commit-ask-to-stage 'stage)
-                      (y-or-n-p
-                       "Nothing staged.  Commit all uncommitted changes? "))
-              (setq this-command 'magit-commit--all)
-              (cons "--all" (or args (list "--"))))
-       (when (and (eq magit-commit-ask-to-stage 'verbose)
-                  (derived-mode-p 'magit-diff-mode))
-         (magit-mode-bury-buffer))))
-    (t
-     (user-error "Nothing staged"))))
+  (let ((magit--refresh-cache (or magit--refresh-cache (list (cons 0 0))))
+        (unstaged 'unset))
+    (cl-flet ((unstaged-p ()
+                (if (eq unstaged 'unset)
+                    (setq unstaged (magit-anything-unstaged-p))
+                  unstaged)))
+      (cond
+        (nopatch (or args (list "--")))
+        ((or (and (not strict)
+                  ;; ^ For amend variants that don't make sense otherwise.
+                  (or (member "--amend" args)
+                      (member "--allow-empty" args)
+                      (member "--reset-author" args)
+                      (member "--signoff" args)
+                      (transient-arg-value "--author=" args)
+                      (transient-arg-value "--date=" args)))
+             (magit-anything-staged-p)
+             (and (member "--all" args)
+                  ;; ^ Everything of nothing is still nothing.
+                  (unstaged-p)))
+         (or args (list "--")))
+        ((and (magit-rebase-in-progress-p)
+              (not (unstaged-p))
+              (y-or-n-p "Nothing staged.  Continue in-progress rebase? "))
+         (setq this-command #'magit-rebase-continue)
+         (magit-run-git-sequencer "rebase" "--continue")
+         nil)
+        ((file-exists-p (expand-file-name "MERGE_MSG" (magit-gitdir)))
+         (cond ((magit-anything-unmerged-p)
+                (user-error "Unresolved conflicts"))
+               ((and (unstaged-p)
+                     (not (y-or-n-p
+                           "Proceed with merge despite unstaged changes? ")))
+                (user-error "Abort"))
+               ((or args (list "--")))))
+        ((not (unstaged-p))
+         (user-error "Nothing staged (or unstaged)"))
+        (magit-commit-ask-to-stage
+         (when (eq magit-commit-ask-to-stage 'verbose)
+           (apply #'magit-diff-unstaged (magit-diff-arguments)))
+         (prog1 (when (or (eq magit-commit-ask-to-stage 'stage)
+                          (y-or-n-p
+                           "Nothing staged.  Commit all uncommitted changes? "))
+                  (setq this-command 'magit-commit--all)
+                  (cons "--all" (or args (list "--"))))
+           (when (and (eq magit-commit-ask-to-stage 'verbose)
+                      (derived-mode-p 'magit-diff-mode))
+             (magit-mode-bury-buffer))))
+        (t
+         (user-error "Nothing staged"))))))
 
 ;;;; Reshelve
 
@@ -681,42 +687,46 @@ an alternative implementation."
         (quit)))))
 
 (defun magit-commit-diff--args ()
-  (let ((rev nil)
-        (arg "--cached")
-        (command (magit-repository-local-get 'this-commit-command))
-        (staged (magit-anything-staged-p))
-        (unstaged
-         ;; Escape $GIT_DIR because `magit-anything-unstaged-p'
-         ;; requires a working tree.
-         (magit-with-toplevel
-           (magit-anything-unstaged-p)))
-        (squash (let ((f (expand-file-name "rebase-merge/rewritten-pending"
-                                           (magit-gitdir))))
-                  (and (file-exists-p f) (length (magit-file-lines f)))))
-        (noalt nil))
-    (pcase (list staged unstaged command)
-      ((guard (not (magit-commit-p "HEAD^")))
-       (setq rev "HEAD")
-       (setq arg nil))
-      ((and `(,_ ,_ magit-commit--rebase)
-            (guard (integerp squash)))
-       (setq rev (format "HEAD~%s" squash)))
-      (`(,_ ,_ magit-commit-amend)
-       (setq rev "HEAD^"))
-      (`(nil nil magit-commit--allow-empty)
-       (setq rev "HEAD")
-       (setq arg nil))
-      ((or `(,_ ,_ magit-commit-reword)
-           `(nil nil ,_))
-       (setq rev "HEAD^..HEAD")
-       (setq arg nil))
-      (`(,_ t magit-commit--all)
-       (setq rev "HEAD")
-       (setq arg nil))
-      (`(nil t handle-switch-frame)
-       ;; Either --all or --allow-empty. Assume it is the former.
-       (setq rev "HEAD")
-       (setq arg nil)))
+  (let* ((magit--refresh-cache (or magit--refresh-cache (list (cons 0 0))))
+         (rev nil)
+         (arg "--cached")
+         (command (magit-repository-local-get 'this-commit-command))
+         (gitdir (magit-gitdir))
+         (squash (let ((f (expand-file-name "rebase-merge/rewritten-pending"
+                                            gitdir)))
+                   (and (file-exists-p f) (length (magit-file-lines f)))))
+         (noalt nil))
+    (cl-flet ((unstaged-p ()
+                ;; Escape $GIT_DIR because `magit-anything-unstaged-p'
+                ;; requires a working tree.
+                (magit-with-toplevel
+                  (magit-anything-unstaged-p))))
+      (cond
+        ((not (magit-commit-p "HEAD^"))
+         (setq rev "HEAD")
+         (setq arg nil))
+        ((and (eq command 'magit-commit--rebase)
+              (integerp squash))
+         (setq rev (format "HEAD~%s" squash)))
+        ((eq command 'magit-commit-amend)
+         (setq rev "HEAD^"))
+        ((eq command 'magit-commit-reword)
+         (setq rev "HEAD^..HEAD")
+         (setq arg nil))
+        ((and (eq command 'magit-commit--all) (unstaged-p))
+         (setq rev "HEAD")
+         (setq arg nil))
+        ((and (not (magit-anything-staged-p))
+              (let ((unstaged (unstaged-p)))
+                (cond ((and unstaged (eq command 'handle-switch-frame))
+                       ;; Either --all or --allow-empty. Assume it is the former.
+                       (setq rev "HEAD")
+                       (setq arg nil))
+                      ((not unstaged)
+                       (setq rev (if (eq command 'magit-commit--allow-empty)
+                                     "HEAD"
+                                   "HEAD^..HEAD"))
+                       (setq arg nil))))))))
     (cond
       ((not
         (and-let*
@@ -727,7 +737,7 @@ an alternative implementation."
       ((eq command 'magit-commit-amend)
        (setq rev nil))
       ((or squash
-           (file-exists-p (expand-file-name "rebase-merge/amend" (magit-gitdir))))
+           (file-exists-p (expand-file-name "rebase-merge/amend" gitdir)))
        (setq rev "HEAD^"))
       ((setq noalt t)))
     (list rev arg noalt)))

@@ -466,8 +466,11 @@ full loading."
 
 (add-to-list 'with-editor-file-name-history-exclude git-commit-filename-regexp)
 
+(defvar git-commit--in-setup nil)
+
 (defun git-commit-setup-font-lock-in-buffer ()
-  (when (and buffer-file-name
+  (when (and (not git-commit--in-setup)
+             buffer-file-name
              (string-match-p git-commit-filename-regexp buffer-file-name))
     (git-commit-setup-font-lock)))
 
@@ -530,76 +533,78 @@ Used as the local value of `header-line-format', in buffer using
   ;; is suppressed while running that hook, so it may be necessary to
   ;; force debugging by modifying those functions directly.  Enabling
   ;; `magit-process-record-invocations' may also help.
-  (let ((gitdir default-directory)
-        (cd (and git-commit-cd-to-toplevel
-                 (or (car (rassoc default-directory magit--separated-gitdirs))
-                     (magit-toplevel)))))
-    ;; Pretend that git-commit-mode is a major-mode,
-    ;; so that directory-local settings can be used.
-    (let ((default-directory
-           (or (and (not (file-exists-p
-                          (expand-file-name ".dir-locals.el" gitdir)))
-                    ;; When $GIT_DIR/.dir-locals.el doesn't exist,
-                    ;; fallback to $GIT_WORK_TREE/.dir-locals.el,
-                    ;; because the maintainer can use the latter
-                    ;; to enforce conventions, while s/he has no
-                    ;; control over the former.
-                    (or cd (magit-toplevel)))
-               gitdir)))
-      (let ((buffer-file-name nil)         ; trick hack-dir-local-variables
-            (major-mode 'git-commit-mode)) ; trick dir-locals-collect-variables
-        (hack-dir-local-variables)
-        (hack-local-variables-apply)))
-    (when cd
-      (setq default-directory cd)))
-  (when git-commit-major-mode
-    (let ((auto-mode-alist
-           ;; `set-auto-mode--apply-alist' removes the remote part from
-           ;; the file-name before looking it up in `auto-mode-alist'.
-           ;; For our temporary entry to be found, we have to modify the
-           ;; file-name the same way.
-           (list (cons (concat "\\`"
-                               (regexp-quote
-                                (or (file-remote-p buffer-file-name 'localname)
-                                    buffer-file-name))
-                               "\\'")
-                       git-commit-major-mode)))
-          ;; The major-mode hook might want to consult these minor
-          ;; modes, while the minor-mode hooks might want to consider
-          ;; the major mode.
-          (git-commit-mode t)
-          (with-editor-mode t))
-      (normal-mode t)))
-  ;; Below we instead explicitly show a message.
-  (setq with-editor-show-usage nil)
-  (unless with-editor-mode
-    ;; Maybe already enabled when using `shell-command' or an Emacs shell.
-    (with-editor-mode 1))
-  (add-hook 'with-editor-finish-query-functions
-            #'git-commit-finish-query-functions nil t)
-  (add-hook 'with-editor-pre-finish-hook #'git-commit-save-message nil t)
-  (add-hook 'with-editor-pre-cancel-hook #'git-commit-save-message nil t)
-  (when (fboundp 'magit-commit--reset-command)
-    (add-hook 'with-editor-post-finish-hook #'magit-commit--reset-command)
-    (add-hook 'with-editor-post-cancel-hook #'magit-commit--reset-command))
-  (git-commit-add-post-finish-hook)
-  (setq with-editor-cancel-message
-        #'git-commit-cancel-message)
-  (git-commit-setup-font-lock)
-  (git-commit-prepare-message-ring)
-  (when (boundp 'save-place)
-    (setq save-place nil))
-  (let ((git-commit-mode-hook nil))
-    (git-commit-mode 1))
-  (with-demoted-errors "Error running git-commit-setup-hook: %S"
-    (run-hooks 'git-commit-setup-hook))
-  (set-buffer-modified-p nil)
-  (when$ git-commit-header-line-format
-    (setq header-line-format
-          (if (stringp $) (substitute-command-keys $) $)))
-  (when git-commit-usage-message
-    (setq with-editor-usage-message git-commit-usage-message))
-  (with-editor-usage-message))
+  (let ((magit--refresh-cache (or magit--refresh-cache (list (cons 0 0)))))
+    (let ((gitdir default-directory)
+          (cd (and git-commit-cd-to-toplevel
+                   (or (car (rassoc default-directory magit--separated-gitdirs))
+                       (magit-toplevel)))))
+      ;; Pretend that git-commit-mode is a major-mode,
+      ;; so that directory-local settings can be used.
+      (let ((default-directory
+             (or (and (not (file-exists-p
+                            (expand-file-name ".dir-locals.el" gitdir)))
+                      ;; When $GIT_DIR/.dir-locals.el doesn't exist,
+                      ;; fallback to $GIT_WORK_TREE/.dir-locals.el,
+                      ;; because the maintainer can use the latter
+                      ;; to enforce conventions, while s/he has no
+                      ;; control over the former.
+                      (or cd (magit-toplevel)))
+                 gitdir)))
+        (let ((buffer-file-name nil)         ; trick hack-dir-local-variables
+              (major-mode 'git-commit-mode)) ; trick dir-locals-collect-variables
+          (hack-dir-local-variables)
+          (hack-local-variables-apply)))
+      (when cd
+        (setq default-directory cd)))
+    (when git-commit-major-mode
+      (let ((auto-mode-alist
+             ;; `set-auto-mode--apply-alist' removes the remote part from
+             ;; the file-name before looking it up in `auto-mode-alist'.
+             ;; For our temporary entry to be found, we have to modify the
+             ;; file-name the same way.
+             (list (cons (concat "\\`"
+                                 (regexp-quote
+                                  (or (file-remote-p buffer-file-name 'localname)
+                                      buffer-file-name))
+                                 "\\'")
+                         git-commit-major-mode)))
+            ;; The major-mode hook might want to consult these minor
+            ;; modes, while the minor-mode hooks might want to consider
+            ;; the major mode.
+            (git-commit-mode t)
+            (with-editor-mode t)
+            (git-commit--in-setup t))
+        (normal-mode t)))
+    ;; Below we instead explicitly show a message.
+    (setq with-editor-show-usage nil)
+    (unless with-editor-mode
+      ;; Maybe already enabled when using `shell-command' or an Emacs shell.
+      (with-editor-mode 1))
+    (add-hook 'with-editor-finish-query-functions
+              #'git-commit-finish-query-functions nil t)
+    (add-hook 'with-editor-pre-finish-hook #'git-commit-save-message nil t)
+    (add-hook 'with-editor-pre-cancel-hook #'git-commit-save-message nil t)
+    (when (fboundp 'magit-commit--reset-command)
+      (add-hook 'with-editor-post-finish-hook #'magit-commit--reset-command)
+      (add-hook 'with-editor-post-cancel-hook #'magit-commit--reset-command))
+    (git-commit-add-post-finish-hook)
+    (setq with-editor-cancel-message
+          #'git-commit-cancel-message)
+    (git-commit-setup-font-lock)
+    (git-commit-prepare-message-ring)
+    (when (boundp 'save-place)
+      (setq save-place nil))
+    (let ((git-commit-mode-hook nil))
+      (git-commit-mode 1))
+    (with-demoted-errors "Error running git-commit-setup-hook: %S"
+      (run-hooks 'git-commit-setup-hook))
+    (set-buffer-modified-p nil)
+    (when$ git-commit-header-line-format
+      (setq header-line-format
+            (if (stringp $) (substitute-command-keys $) $)))
+    (when git-commit-usage-message
+      (setq with-editor-usage-message git-commit-usage-message))
+    (with-editor-usage-message)))
 
 (define-minor-mode git-commit-mode
   "Auxiliary minor mode used when editing Git commit messages.
@@ -690,12 +695,16 @@ comment and anything below the cut line (\"--- >8 ---\")."
   (not (= (char-after (pos-bol))
           (aref comment-start 0))))
 
+(defvar-local git-commit--diff-propertize-pending nil)
+
 (defun git-commit-collapse-diff ()
   "Collapse inline diff and add button to allow expanding it."
   (save-excursion
     (goto-char (point-min))
     (when (re-search-forward (format "%s -+ >8 -+" comment-start) nil t)
-      (let ((elt '(git-commit-diff t)))
+      (let ((elt '(git-commit-diff t))
+            (ov (make-overlay (point) (point-max) nil nil t)))
+        (overlay-put ov 'invisible 'git-commit-diff)
         (add-to-invisibility-spec elt)
         (make-button (pos-bol) (point)
                      'face 'git-commit-comment-button
@@ -704,15 +713,19 @@ comment and anything below the cut line (\"--- >8 ---\")."
                                "<tab>" #'push-button)
                      'action (lambda (_)
                                (if (memq elt buffer-invisibility-spec)
-                                   (remove-from-invisibility-spec elt)
+                                   (progn
+                                     (when git-commit--diff-propertize-pending
+                                       (setq git-commit--diff-propertize-pending nil)
+                                       (with-silent-modifications
+                                         (git-commit-propertize-diff t))
+                                       (move-overlay ov (overlay-start ov) (point-max)))
+                                     (remove-from-invisibility-spec elt))
                                  (add-to-invisibility-spec elt))
                                ;; KLUDGE Force "redisplay".
                                (when-let ((w1 (selected-window))
                                           (w2 (next-window)))
                                  (select-window w2)
-                                 (select-window w1)))))
-      (let ((ov (make-overlay (point) (point-max))))
-        (overlay-put ov 'invisible 'git-commit-diff)))))
+                                 (select-window w1))))))))
 
 (defun git-commit-setup-bug-reference ()
   "Turn on `bug-reference-mode' while working around a limitation of VC.
@@ -836,19 +849,22 @@ Save current message first."
                  (make-ring log-edit-maximum-comment-ring-size)))))
 
 (defun git-commit-buffer-message ()
-  (let ((flush (concat "^" comment-start))
-        (str (buffer-substring-no-properties (point-min) (point-max))))
-    (with-temp-buffer
-      (insert str)
-      (goto-char (point-min))
-      (when (re-search-forward (concat flush " -+ >8 -+$") nil t)
-        (delete-region (pos-bol) (point-max)))
-      (goto-char (point-min))
-      (flush-lines flush)
-      (goto-char (point-max))
-      (unless (eq (char-before) ?\n)
-        (insert ?\n))
-      (setq str (buffer-string)))
+  (let* ((flush (concat "^" comment-start))
+         (end (save-excursion
+                (goto-char (point-min))
+                (if (re-search-forward (concat flush " -+ >8 -+$") nil t)
+                    (pos-bol)
+                  (point-max))))
+         (src (current-buffer))
+         (beg (point-min))
+         (str (with-temp-buffer
+                (insert-buffer-substring-no-properties src beg end)
+                (goto-char (point-min))
+                (flush-lines flush)
+                (goto-char (point-max))
+                (unless (eq (char-before) ?\n)
+                  (insert ?\n))
+                (buffer-string))))
     (and (not (string-match "\\`[ \t\n\r]*\\'" str))
          (progn
            (when (string-match "\\`\n\\{2,\\}" str)
@@ -1244,37 +1260,45 @@ Added to `font-lock-extend-region-functions'."
               t t)
     (font-lock-add-keywords nil git-commit-font-lock-keywords)))
 
-(defun git-commit-propertize-diff ()
-  (require 'diff-mode)
-  (save-excursion
-    (goto-char (point-min))
-    (when (re-search-forward "^diff --git" nil t)
-      (beginning-of-line)
-      (let ((buffer (current-buffer)))
-        (insert
-         (with-temp-buffer
-           (insert
-            (with-current-buffer buffer
-              (prog1 (buffer-substring-no-properties (point) (point-max))
-                (delete-region (point) (point-max)))))
-           (let ((diff-default-read-only nil))
-             (diff-mode))
-           ;; These won't survive copying to another buffer,
-           ;; so let's not waste any time.  See #5483.
-           (setq-local diff-refine nil)
-           (setq-local diff-font-lock-syntax nil)
-           (setq-local diff-font-lock-prettify nil)
-           (let ((font-lock-verbose nil)
-                 (font-lock-support-mode nil))
-             (font-lock-ensure))
-           (let ((pos (point-min)))
-             (while-let ((next (next-single-property-change pos 'face)))
-               (put-text-property pos next 'font-lock-face
-                                  (get-text-property pos 'face))
-               (setq pos next))
-             (put-text-property pos (point-max) 'font-lock-face
-                                (get-text-property pos 'face)))
-           (buffer-string)))))))
+(defun git-commit-propertize-diff (&optional force)
+  (if (and (not force)
+           (memq 'git-commit-collapse-diff git-commit-setup-hook)
+           (save-excursion
+             (goto-char (point-min))
+             (re-search-forward (format "%s -+ >8 -+" comment-start) nil t)))
+      (setq git-commit--diff-propertize-pending t)
+    (require 'diff-mode)
+    (save-excursion
+      (goto-char (point-min))
+      (when (re-search-forward "^diff --git" nil t)
+        (beginning-of-line)
+        (let ((buffer (current-buffer))
+              (beg (point))
+              (end (point-max)))
+          (with-temp-buffer
+            (insert-buffer-substring-no-properties buffer beg end)
+            (let ((diff-default-read-only nil))
+              (diff-mode))
+            ;; These won't survive copying to another buffer,
+            ;; so let's not waste any time.  See #5483.
+            (setq-local diff-refine nil)
+            (setq-local diff-font-lock-syntax nil)
+            (setq-local diff-font-lock-prettify nil)
+            (let ((font-lock-verbose nil)
+                  (font-lock-support-mode nil))
+              (font-lock-ensure))
+            (let ((pos (point-min)))
+              (while-let ((next (next-single-property-change pos 'face)))
+                (put-text-property pos next 'font-lock-face
+                                   (get-text-property pos 'face))
+                (setq pos next))
+              (put-text-property pos (point-max) 'font-lock-face
+                                 (get-text-property pos 'face)))
+            (let ((tmp (current-buffer)))
+              (with-current-buffer buffer
+                (delete-region beg end)
+                (goto-char beg)
+                (insert-buffer-substring tmp)))))))))
 
 ;;; Elisp Text Mode
 
@@ -1324,13 +1348,14 @@ commit, then the hook is not run at all."
   :type 'number)
 
 (defun git-commit-add-post-finish-hook ()
-  (unless (memq last-command
-                '(magit-sequencer-continue
-                  magit-sequencer-skip
-                  magit-am-continue
-                  magit-am-skip
-                  magit-rebase-continue
-                  magit-rebase-skip))
+  (when (and git-commit-post-finish-hook
+             (not (memq last-command
+                        '(magit-sequencer-continue
+                          magit-sequencer-skip
+                          magit-am-continue
+                          magit-am-skip
+                          magit-rebase-continue
+                          magit-rebase-skip))))
     (add-hook 'with-editor-post-finish-hook
               (apply-partially #'git-commit-run-post-finish-hook
                                (magit-rev-parse "HEAD"))
