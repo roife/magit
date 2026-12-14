@@ -246,6 +246,21 @@ Valid values are:
           (const :tag "Use args from buffer if it is current" current)
           (const :tag "Never use args from buffer" never)))
 
+(defcustom magit-status-async-refresh nil
+  "Whether to prefetch Git data asynchronously when refreshing status buffers.
+
+When non-nil, opening or refreshing a local `magit-status-mode'
+buffer runs its read-only Git prefetch queries asynchronously
+without blocking Emacs's UI thread, then atomically redraws the
+buffer once the results arrive.  Existing status buffers remain
+visible and interactive while the refresh is in flight
+\(stale-while-revalidate).  Synchronous callers, TRAMP buffers,
+bare repositories, debug mode, and `magit-status-here' always use
+the synchronous path."
+  :package-version '(magit . "4.3.0")
+  :group 'magit-status
+  :type 'boolean)
+
 ;;; Commands
 
 ;;;###autoload
@@ -474,6 +489,7 @@ Type \\[magit-commit] to create a commit.
   :interactive nil
   :group 'magit-status
   (magit-hack-dir-local-variables)
+  (add-hook 'kill-buffer-hook #'magit-status--cancel-async nil t)
   (setq magit--imenu-group-types '(not branch commit)))
 
 (put 'magit-status-mode 'magit-diff-default-arguments
@@ -843,8 +859,27 @@ MAX-ENTRIES (default 128) and MAX-DIRS (default 64) bound syscall cost."
           "\\(?:^\\|\0\\|\n\\)\\(?:include\\.\\|includeif\\.\\|extensions\\.worktreeconfig\\)"
           out))))
 
+(defun magit-status--read-ref-oid (gdir ref)
+  "Resolve full ref name REF in GDIR to a hex OID in pure Elisp, or nil."
+  (let ((loose (expand-file-name ref gdir)))
+    (if (file-regular-p loose)
+        (let ((oid (with-temp-buffer
+                     (insert-file-contents loose nil 0 128)
+                     (string-trim (buffer-string)))))
+          (and (string-match-p "\\`[0-9a-f]\\{40,64\\}\\'" oid) oid))
+      (let* ((packed (expand-file-name "packed-refs" gdir))
+             (attr (file-attributes packed 'integer)))
+        (when (and attr (< (file-attribute-size attr) 65536))
+          (with-temp-buffer
+            (insert-file-contents packed)
+            (when (re-search-forward
+                   (concat "^\\([0-9a-f]\\{40,64\\}\\) "
+                           (regexp-quote ref) "$")
+                   nil t)
+              (match-string 1))))))))
+
 (defun magit-status--read-head-oid (gdir)
-  "Resolve HEAD object ID from GDIR in pure Elisp, or nil if packed/unavailable."
+  "Resolve HEAD object ID from GDIR in pure Elisp, or nil if unavailable."
   (when (and gdir (not (file-remote-p gdir)))
     (ignore-errors
       (let ((head-str
@@ -855,24 +890,56 @@ MAX-ENTRIES (default 128) and MAX-DIRS (default 64) bound syscall cost."
           ((string-match-p "\\`[0-9a-f]\\{40,64\\}\\'" head-str)
            head-str)
           ((string-prefix-p "ref: " head-str)
-           (let* ((ref (substring head-str 5))
-                  (loose (expand-file-name ref gdir)))
-             (if (file-regular-p loose)
-                 (let ((oid (with-temp-buffer
-                              (insert-file-contents loose nil 0 128)
-                              (string-trim (buffer-string)))))
-                   (and (string-match-p "\\`[0-9a-f]\\{40,64\\}\\'" oid) oid))
-               ;; Check packed-refs only when small (< 64KB)
-               (let* ((packed (expand-file-name "packed-refs" gdir))
-                      (attr (file-attributes packed 'integer)))
-                 (when (and attr (< (file-attribute-size attr) 65536))
-                   (with-temp-buffer
-                     (insert-file-contents packed)
-                     (when (re-search-forward
-                            (concat "^\\([0-9a-f]\\{40,64\\}\\) "
-                                    (regexp-quote ref) "$")
-                            nil t)
-                       (match-string 1)))))))))))))
+           (magit-status--read-ref-oid gdir (substring head-str 5))))))))
+
+(defun magit-status--read-cold-log-hint (gdir head-oid)
+  "Infer initial log hint (HAS-OID UPSTREAM AHEAD-STATE BEHIND-POS) in Elisp.
+Used on cold first open when no prior refresh hint is available so
+read-only `git log' queries can run speculatively in Wave 1."
+  (when (and gdir head-oid (not (file-remote-p gdir)))
+    (ignore-errors
+      (let* ((head-str
+              (with-temp-buffer
+                (insert-file-contents (expand-file-name "HEAD" gdir) nil 0 256)
+                (string-trim (buffer-string))))
+             (branch (and (string-prefix-p "ref: refs/heads/" head-str)
+                          (substring head-str 16)))
+             (upstream nil)
+             (up-oid nil))
+        (when branch
+          (with-temp-buffer
+            (insert-file-contents (expand-file-name "config" gdir) nil 0 32768)
+            (let ((sec-re (concat "^[ \t]*\\[branch \""
+                                  (regexp-quote branch)
+                                  "\"\\][ \t]*$")))
+              (when (re-search-forward sec-re nil t)
+                (let* ((sec-start (point))
+                       (sec-end (or (and (re-search-forward "^[ \t]*\\[" nil t)
+                                         (match-beginning 0))
+                                    (point-max)))
+                       remote merge)
+                  (goto-char sec-start)
+                  (when (re-search-forward
+                         "^[ \t]*remote[ \t]*=[ \t]*\\(.+\\)$" sec-end t)
+                    (setq remote (string-trim (match-string 1))))
+                  (goto-char sec-start)
+                  (when (re-search-forward
+                         "^[ \t]*merge[ \t]*=[ \t]*\\(.+\\)$" sec-end t)
+                    (setq merge (string-trim (match-string 1))))
+                  (when (and remote merge
+                             (not (equal remote "."))
+                             (string-prefix-p "refs/heads/" merge))
+                    (let* ((short-merge (substring merge 11))
+                           (full-up (concat "refs/remotes/" remote "/" short-merge)))
+                      (when (setq up-oid (magit-status--read-ref-oid gdir full-up))
+                        (setq upstream (concat remote "/" short-merge))))))))))
+        (cond
+          ((not upstream)
+           (list t nil 'zero nil))
+          ((equal head-oid up-oid)
+           (list t upstream 'zero nil))
+          (t
+           (list t upstream 'pos nil)))))))
 
 (defun magit-status--prefetch-log-specs (has-oid upstream ahead-state behind-pos)
   "Build parallel prefetch specs for status header and log sections.
@@ -1094,7 +1161,9 @@ Return nil if parallel prefetch cannot be used for the current buffer."
              (logs-hit (and logs-stamp
                             (equal logs-stamp (plist-get pcache :logs-stamp))
                             (plist-get pcache :logs-v2-sig)))
-             (last-hint magit--status-last-log-hint)
+             (last-hint (or magit--status-last-log-hint
+                            (and (not reftable-p)
+                                 (magit-status--read-cold-log-hint gdir head-oid))))
              (spec-log-specs
               (and (not logs-hit)
                    last-hint
@@ -1412,12 +1481,103 @@ refreshes to a single `git status --porcelain=v2' invocation."
          plan v2 (magit--run-git-parallel w2-specs)))
       v2)))
 
+(defvar magit--status-sync-refresh nil)
+(defvar magit--status-prefetch-already-done nil)
+(defvar magit-status--async-allow-batch nil)
+(defvar-local magit-status--async-gen 0)
+(put 'magit-status--async-gen 'permanent-local t)
+(defvar-local magit-status--async-cancel nil)
+(put 'magit-status--async-cancel 'permanent-local t)
+
+(defun magit-status--cancel-async ()
+  "Cancel any in-flight asynchronous refresh for the current status buffer."
+  (setq magit-status--async-gen (1+ magit-status--async-gen))
+  (when (functionp magit-status--async-cancel)
+    (let ((fn magit-status--async-cancel))
+      (setq magit-status--async-cancel nil)
+      (funcall fn))))
+
+(defun magit-status--try-async-refresh (created initial-section select-section)
+  "Start a non-blocking async prefetch and redraw for `magit-status-mode'.
+Return non-nil if an async refresh was started, nil to fall back to sync."
+  (when (and magit-status-async-refresh
+             (derived-mode-p 'magit-status-mode)
+             (not magit--status-sync-refresh)
+             (or (not noninteractive) magit-status--async-allow-batch)
+             (not magit-git-debug)
+             (not magit-process-record-invocations)
+             (not (file-remote-p default-directory))
+             (not select-section)
+             (magit-git-version>= "2.14.0"))
+    ;; Prime buffer-local repo info using any outer refresh cache before
+    ;; detaching into an async cache.
+    (magit-status--seed-repo-info)
+    (let ((cache (list (cons 0 0))))
+      (let ((magit--refresh-cache cache))
+        (magit-status--seed-repo-info)
+        (when-let ((plan (magit-status--prefetch-plan-wave1)))
+          (magit-status--cancel-async)
+          (let* ((gen magit-status--async-gen)
+                 (buf (current-buffer))
+                 (w1-specs (plist-get plan :wave1-specs))
+                 (apply-redraw
+                  (lambda (v2)
+                    (when (and (buffer-live-p buf)
+                               (eql gen (buffer-local-value
+                                         'magit-status--async-gen buf)))
+                      (with-current-buffer buf
+                        (setq magit-status--async-cancel nil)
+                        (let ((magit--refresh-cache cache)
+                              (magit--status-sync-refresh t)
+                              (magit--status-prefetch-already-done (and v2 t)))
+                          (magit-refresh-buffer
+                           created
+                           :initial-section initial-section
+                           :select-section select-section)))))))
+            (when (and created (= (point-min) (point-max)))
+              (let ((inhibit-read-only t))
+                (magit-insert-section (status)
+                  (insert (propertize "Refreshing...\n" 'face 'magit-dimmed))))
+              (set-buffer-modified-p nil))
+            (setq magit-status--async-cancel
+                  (magit--run-git-parallel-async
+                   w1-specs
+                   (lambda (w1-res)
+                     (when (and (buffer-live-p buf)
+                                (eql gen (buffer-local-value
+                                          'magit-status--async-gen buf)))
+                       (with-current-buffer buf
+                         (let* ((magit--refresh-cache cache)
+                                (after1 (magit-status--prefetch-finish-wave1
+                                         plan w1-res))
+                                (v2 (car after1))
+                                (w2-specs (cdr after1)))
+                           (if (and v2 w2-specs)
+                               (setq magit-status--async-cancel
+                                     (magit--run-git-parallel-async
+                                      w2-specs
+                                      (lambda (w2-res)
+                                        (when (and (buffer-live-p buf)
+                                                   (eql gen
+                                                        (buffer-local-value
+                                                         'magit-status--async-gen
+                                                         buf)))
+                                          (with-current-buffer buf
+                                            (let ((magit--refresh-cache cache))
+                                              (magit-status--prefetch-finish-wave2
+                                               plan v2 w2-res))
+                                            (funcall apply-redraw v2))))))
+                             (funcall apply-redraw v2))))))))
+            t))))))
+
 (defun magit-status-refresh-buffer ()
-  (magit-status--seed-repo-info)
-  (unless (and (not (magit-bare-repo-p))
-               (magit-git-version>= "2.14.0")
-               (magit-status--prefetch-all))
-    (magit-git-exit-code "update-index" "--refresh"))
+  (unless magit--status-prefetch-already-done
+    (magit-status--cancel-async)
+    (magit-status--seed-repo-info)
+    (unless (and (not (magit-bare-repo-p))
+                 (magit-git-version>= "2.14.0")
+                 (magit-status--prefetch-all))
+      (magit-git-exit-code "update-index" "--refresh")))
   (setq magit-section-inhibit-markers 'delay)
   (magit-insert-section (status)
     (magit-run-section-hook 'magit-status-sections-hook)))
@@ -1546,6 +1706,7 @@ fall back to a full `magit-refresh-buffer'."
                ('in     (setq state 'after) (push child after))
                ('after  (push child after)))))))
       (when (and ok old-file-secs)
+        (magit-status--cancel-async)
         (setq before (nreverse before)
               old-file-secs (nreverse old-file-secs)
               after (nreverse after))

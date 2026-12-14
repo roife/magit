@@ -788,6 +788,81 @@ local directories when `magit-git-debug' and
           (when (buffer-live-p err-buf)
             (kill-buffer err-buf)))))))
 
+(defun magit--run-git-parallel-async (specs callback)
+  "Run read-only Git commands SPECS concurrently without blocking.
+Each element of SPECS has the form (KEY ARGS &optional GLOBAL-ARGS).
+Invoke CALLBACK with an alist of (KEY EXIT-CODE . STDOUT-STRING)
+once all processes have exited.  Return a zero-argument cancel
+function that terminates remaining processes and cleans up buffers."
+  (if (null specs)
+      (progn (funcall callback nil) #'ignore)
+    (let* ((exe (magit-git-executable))
+           (process-environment (magit-process-environment))
+           (coding (magit--process-coding-system))
+           (err-buf (generate-new-buffer " *magit-async-err*" t))
+           (count (length specs))
+           (remaining count)
+           (results (make-vector count nil))
+           (procs nil)
+           (bufs nil)
+           (cancelled nil)
+           (cancel
+            (lambda ()
+              (unless cancelled
+                (setq cancelled t)
+                (dolist (p procs)
+                  (set-process-sentinel p #'ignore)
+                  (when (process-live-p p)
+                    (delete-process p)))
+                (dolist (b bufs)
+                  (when (buffer-live-p b)
+                    (kill-buffer b)))
+                (when (buffer-live-p err-buf)
+                  (kill-buffer err-buf)))))
+           (idx 0))
+      (condition-case err
+          (dolist (spec specs)
+            (pcase-let* ((`(,key ,args ,gargs) spec)
+                         (slot idx)
+                         (magit-git-global-arguments
+                          (or gargs magit-git-global-arguments))
+                         (full-args (magit-process-git-arguments args))
+                         (buf (generate-new-buffer " *magit-async*" t))
+                         (proc (make-process
+                                :name (format "magit-async-%s" key)
+                                :buffer buf
+                                :command (cons exe full-args)
+                                :connection-type 'pipe
+                                :coding coding
+                                :stderr err-buf
+                                :noquery t
+                                :sentinel
+                                (lambda (p _event)
+                                  (when (and (not cancelled)
+                                             (not (process-live-p p)))
+                                    (aset results slot
+                                          (cons key
+                                                (cons (process-exit-status p)
+                                                      (if (buffer-live-p buf)
+                                                          (with-current-buffer buf
+                                                            (buffer-string))
+                                                        ""))))
+                                    (when (buffer-live-p buf)
+                                      (kill-buffer buf))
+                                    (setq remaining (1- remaining))
+                                    (when (zerop remaining)
+                                      (when (buffer-live-p err-buf)
+                                        (kill-buffer err-buf))
+                                      (funcall callback
+                                               (append results nil))))))))
+              (push proc procs)
+              (push buf bufs)
+              (setq idx (1+ idx))))
+        (error
+         (funcall cancel)
+         (signal (car err) (cdr err))))
+      cancel)))
+
 (defun magit-git-string (&rest args)
   "Execute Git with ARGS, returning the first line of its output (stdout).
 If the exit code isn't zero or if there is no output, then return nil.
