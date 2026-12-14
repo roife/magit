@@ -2041,13 +2041,19 @@ need an unique value, so we use that string in the pushremote case."
 (defun magit-insert-unpulled-from-upstream ()
   "Insert commits that haven't been pulled from the upstream yet."
   (when-let ((upstream (magit-get-upstream-branch)))
-    (magit-insert-section (unpulled "..@{upstream}" t)
-      (magit-insert-heading
-        (format (propertize "Unpulled from %s."
-                            'font-lock-face 'magit-section-heading)
-                upstream))
-      (magit--insert-log nil "..@{upstream}" magit-buffer-log-args)
-      (magit-log-insert-child-count))))
+    (let ((v2 (magit--refresh-cache-get
+               (list default-directory 'magit-porcelain-v2))))
+      (unless (and v2
+                   (equal (plist-get v2 :upstream)
+                          (substring-no-properties upstream))
+                   (eql (plist-get v2 :behind) 0))
+        (magit-insert-section (unpulled "..@{upstream}" t)
+          (magit-insert-heading
+            (format (propertize "Unpulled from %s."
+                                'font-lock-face 'magit-section-heading)
+                    upstream))
+          (magit--insert-log nil "..@{upstream}" magit-buffer-log-args)
+          (magit-log-insert-child-count))))))
 
 (magit-define-section-jumper magit-jump-to-unpulled-from-pushremote
   "Unpulled from <push-remote>" unpulled "..@{push}"
@@ -2105,13 +2111,20 @@ then show the last `magit-log-section-commit-count' commits."
 (defun magit-insert-unpushed-to-upstream (&optional upstream)
   "Insert commits that haven't been pushed to the upstream yet."
   (when (or upstream (magit-git-success "rev-parse" "@{upstream}"))
-    (magit-insert-section (unpushed "@{upstream}..")
-      (magit-insert-heading
-        (format (propertize "Unmerged into %s."
-                            'font-lock-face 'magit-section-heading)
-                (or upstream (magit-get-upstream-branch))))
-      (magit--insert-log nil "@{upstream}.." magit-buffer-log-args)
-      (magit-log-insert-child-count))))
+    (let* ((up (or upstream (magit-get-upstream-branch)))
+           (v2 (magit--refresh-cache-get
+                (list default-directory 'magit-porcelain-v2))))
+      (unless (and v2 up
+                   (equal (plist-get v2 :upstream)
+                          (substring-no-properties up))
+                   (eql (plist-get v2 :ahead) 0))
+        (magit-insert-section (unpushed "@{upstream}..")
+          (magit-insert-heading
+            (format (propertize "Unmerged into %s."
+                                'font-lock-face 'magit-section-heading)
+                    up))
+          (magit--insert-log nil "@{upstream}.." magit-buffer-log-args)
+          (magit-log-insert-child-count))))))
 
 (defun magit-insert-recent-commits (&optional type value)
   "Insert section showing recent commits.

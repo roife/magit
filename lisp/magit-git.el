@@ -361,6 +361,30 @@ top-level directory of a repository.  ARGUMENTS are arguments to git.
 ACTION is a symbol identifying an action other than calling git.  VALUE
 is the cached value.")
 
+(defun magit--refresh-cache-table ()
+  (when magit--refresh-cache
+    (or (cdr magit--refresh-cache)
+        (let ((ht (make-hash-table :test #'equal)))
+          (puthash 'magit--recursion-depth (recursion-depth) ht)
+          (setcdr magit--refresh-cache ht)))))
+
+(defun magit--refresh-cache-put (key value)
+  (when-let ((table (magit--refresh-cache-table)))
+    (when (hash-table-p table)
+      (puthash key value table)))
+  value)
+
+(defun magit--refresh-cache-get (key &optional default)
+  (if-let ((table (and magit--refresh-cache (cdr magit--refresh-cache))))
+      (if (hash-table-p table)
+          (gethash key table default)
+        (if-let ((entry (assoc key table)))
+            (cdr entry)
+          default))
+    default))
+
+(defvar magit-process-record-invocations)
+
 (defmacro magit--with-refresh-cache (key &rest body)
   (declare (indent 1) (debug (form body)))
   (let ((k (gensym))
@@ -635,56 +659,134 @@ insert the run command and stderr into the process buffer."
 
 (defun magit--git-insert (return-error &rest args)
   (setq args (flatten-tree args))
-  (if (or return-error magit-git-debug)
-      (let* ((reusable (and magit--refresh-stderr-file
-                            (not magit--refresh-stderr-in-use)))
-             (magit--refresh-stderr-in-use (or reusable magit--refresh-stderr-in-use))
-             (log (if reusable
-                      (or (car magit--refresh-stderr-file)
-                          (setcar magit--refresh-stderr-file
-                                  (make-nearby-temp-file "magit-stderr")))
-                    (make-nearby-temp-file "magit-stderr"))))
-        (unwind-protect
-            (let (exit errmsg)
-              (setq exit (magit-process-git (list t log) args))
-              (when (or (> exit 0) (eq magit-git-debug 'include-success))
-                (when (file-exists-p log)
-                  (with-temp-buffer
-                    (insert-file-contents log)
-                    (goto-char (point-max))
-                    (setq errmsg
-                          (cond
-                            ((eq return-error 'full)
-                             (let ((str (buffer-string)))
-                               (and (not (equal str "")) str)))
-                            ((functionp magit-git-debug)
-                             (funcall magit-git-debug (buffer-string)))
-                            ((magit--locate-error-message)))))
-                  (when magit-git-debug
-                    (let ((magit-git-debug nil))
-                      (with-current-buffer (magit-process-buffer t)
-                        (magit-process-finish-section
-                         (magit-process-insert-section
-                          default-directory magit-git-executable
-                          (magit-process-git-arguments args)
-                          exit log 'magit-section-secondary-heading)
-                         exit)))))
-                (cond ((not magit-git-debug))
-                      (errmsg (message "magit--git-insert: %S" errmsg))
-                      ((zerop exit))
-                      ((message "magit--git-insert: %s %s"
-                                "Git returned with exit-code" exit))))
-              (or (and return-error errmsg)
-                  exit))
-          (unless reusable
-            (ignore-errors (delete-file log)))))
-    (magit-process-git (list t nil) args)))
+  (let ((prefetched
+         (and magit--refresh-cache
+              (not magit-git-debug)
+              (not magit-process-record-invocations)
+              (magit--refresh-cache-get
+               (list default-directory 'magit-git-insert args)
+               'magit--prefetch-miss))))
+    (if (and (consp prefetched)
+             (or (not return-error) (zerop (car prefetched))))
+        (progn
+          (when (cdr prefetched)
+            (insert (cdr prefetched)))
+          (car prefetched))
+      (if (or return-error magit-git-debug)
+          (let* ((reusable (and magit--refresh-stderr-file
+                                (not magit--refresh-stderr-in-use)))
+                 (magit--refresh-stderr-in-use (or reusable magit--refresh-stderr-in-use))
+                 (log (if reusable
+                          (or (car magit--refresh-stderr-file)
+                              (setcar magit--refresh-stderr-file
+                                      (make-nearby-temp-file "magit-stderr")))
+                        (make-nearby-temp-file "magit-stderr"))))
+            (unwind-protect
+                (let (exit errmsg)
+                  (setq exit (magit-process-git (list t log) args))
+                  (when (or (> exit 0) (eq magit-git-debug 'include-success))
+                    (when (file-exists-p log)
+                      (with-temp-buffer
+                        (insert-file-contents log)
+                        (goto-char (point-max))
+                        (setq errmsg
+                              (cond
+                                ((eq return-error 'full)
+                                 (let ((str (buffer-string)))
+                                   (and (not (equal str "")) str)))
+                                ((functionp magit-git-debug)
+                                 (funcall magit-git-debug (buffer-string)))
+                                ((magit--locate-error-message)))))
+                      (when magit-git-debug
+                        (let ((magit-git-debug nil))
+                          (with-current-buffer (magit-process-buffer t)
+                            (magit-process-finish-section
+                             (magit-process-insert-section
+                              default-directory magit-git-executable
+                              (magit-process-git-arguments args)
+                              exit log 'magit-section-secondary-heading)
+                             exit)))))
+                    (cond ((not magit-git-debug))
+                          (errmsg (message "magit--git-insert: %S" errmsg))
+                          ((zerop exit))
+                          ((message "magit--git-insert: %s %s"
+                                    "Git returned with exit-code" exit))))
+                  (or (and return-error errmsg)
+                      exit))
+              (unless reusable
+                (ignore-errors (delete-file log)))))
+        (magit-process-git (list t nil) args)))))
 
 (defun magit--locate-error-message ()
   (goto-char (point-max))
   (and (run-hook-wrapped 'magit-process-error-message-regexps
                          (##re-search-backward % nil t))
        (match-str 1)))
+
+(declare-function magit--process-coding-system "magit-process" ())
+(declare-function magit-process-environment "magit-process" ())
+
+(defun magit--run-git-parallel (specs)
+  "Run read-only Git commands SPECS in parallel and return an alist.
+Each element of SPECS has the form (KEY ARGS &optional GLOBAL-ARGS),
+where ARGS is a list of Git arguments and GLOBAL-ARGS overrides
+`magit-git-global-arguments' when non-nil.  Return an alist of
+\(KEY EXIT-CODE . STDOUT-STRING).  Only uses parallel processes on
+local directories when `magit-git-debug' and
+`magit-process-record-invocations' are nil."
+  (when specs
+    (if (or (file-remote-p default-directory)
+            magit-git-debug
+            magit-process-record-invocations)
+        (mapcar (lambda (spec)
+                  (pcase-let* ((`(,key ,args ,gargs) spec)
+                               (magit-git-global-arguments
+                                (or gargs magit-git-global-arguments)))
+                    (magit--with-temp-process-buffer
+                      (let ((exit (magit-process-git (list t nil) args)))
+                        (cons key (cons exit (buffer-string)))))))
+                specs)
+      (let* ((exe (magit-git-executable))
+             (process-environment (magit-process-environment))
+             (coding (magit--process-coding-system))
+             (err-buf (generate-new-buffer " *magit-prefetch-err*" t))
+             (entries nil))
+        (unwind-protect
+            (progn
+              (dolist (spec specs)
+                (pcase-let* ((`(,key ,args ,gargs) spec)
+                             (magit-git-global-arguments
+                              (or gargs magit-git-global-arguments))
+                             (full-args (magit-process-git-arguments args))
+                             (buf (generate-new-buffer " *magit-prefetch*" t))
+                             (proc (make-process
+                                    :name (format "magit-prefetch-%s" key)
+                                    :buffer buf
+                                    :command (cons exe full-args)
+                                    :connection-type 'pipe
+                                    :coding coding
+                                    :stderr err-buf
+                                    :noquery t
+                                    :sentinel #'ignore)))
+                  (push (list key proc buf) entries)))
+              (dolist (entry entries)
+                (let ((proc (nth 1 entry)))
+                  (while (process-live-p proc)
+                    (accept-process-output proc 0.05))))
+              (mapcar (lambda (entry)
+                        (pcase-let ((`(,key ,proc ,buf) entry))
+                          (cons key
+                                (cons (process-exit-status proc)
+                                      (with-current-buffer buf
+                                        (buffer-string))))))
+                      (nreverse entries)))
+          (dolist (entry entries)
+            (when (process-live-p (nth 1 entry))
+              (delete-process (nth 1 entry)))
+            (when (buffer-live-p (nth 2 entry))
+              (kill-buffer (nth 2 entry))))
+          (when (buffer-live-p err-buf)
+            (kill-buffer err-buf)))))))
 
 (defun magit-git-string (&rest args)
   "Execute Git with ARGS, returning the first line of its output (stdout).
@@ -1385,13 +1487,19 @@ See also `magit-untracked-files'."
                     ("all" 'all))
                   magit-status-show-untracked-files))
        (_(not (eq value 'no))))
-    (let ((default-directory
-           (if files default-directory (or (magit-toplevel) default-directory))))
-      (apply #'magit-git-items "ls-files" "--full-name" "--others"
-             "--exclude-standard" "-z"
-             (and (not (eq value 'all))
-                  (list "--directory" "--no-empty-directory"))
-             "--" files))))
+    (let* ((mode (if (eq value 'all) 'all 'normal))
+           (v2 (and (not files)
+                    (magit--refresh-cache-get
+                     (list default-directory 'magit-porcelain-v2)))))
+      (if (and v2 (eq (plist-get v2 :untracked-mode) mode))
+          (copy-sequence (plist-get v2 :untracked))
+        (let ((default-directory
+               (if files default-directory (or (magit-toplevel) default-directory))))
+          (apply #'magit-git-items "ls-files" "--full-name" "--others"
+                 "--exclude-standard" "-z"
+                 (and (not (eq value 'all))
+                      (list "--directory" "--no-empty-directory"))
+                 "--" files))))))
 
 (defun magit-ignored-files (&rest args)
   (magit-list-files "--others" "--ignored" "--exclude-standard" args))
@@ -1745,7 +1853,14 @@ Optional ARGS are additional argument to \"git merge-base\"."
 
 (defun magit-rev-ancestor-p (a b)
   "Return non-nil if commit A is an ancestor of commit B."
-  (magit-git-success "merge-base" "--is-ancestor" a b))
+  (let ((v2 (and (equal a "HEAD")
+                 (magit--refresh-cache-get
+                  (list default-directory 'magit-porcelain-v2)))))
+    (if (and v2
+             (integerp (plist-get v2 :ahead))
+             (equal (plist-get v2 :upstream) (substring-no-properties b)))
+        (= (plist-get v2 :ahead) 0)
+      (magit-git-success "merge-base" "--is-ancestor" a b))))
 
 (defun magit-rev-equal (a b)
   "Return t if there are no differences between the commits A and B."

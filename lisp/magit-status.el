@@ -497,8 +497,174 @@ Type \\[magit-commit] to create a commit.
         (magit-buffer-log-args   largs)
         (magit-buffer-log-files  lfiles)))))
 
+(defvar-local magit--status-repo-info nil
+  "Cached (DEFAULT-DIRECTORY TOPLEVEL GITDIR BARE-P) for this status buffer.")
+
+(defun magit-status--seed-repo-info ()
+  "Populate refresh cache with verified repository metadata."
+  (when (and magit--refresh-cache
+             (not (getenv "GIT_DIR"))
+             (not (getenv "GIT_WORK_TREE")))
+    (let ((info magit--status-repo-info))
+      (unless (and info
+                   (equal (nth 0 info) default-directory)
+                   (file-directory-p (nth 2 info)))
+        (let* ((top (magit-toplevel))
+               (gdir (magit-gitdir))
+               (bare (magit-bare-repo-p)))
+          (setq info (and top gdir (list default-directory top gdir bare))
+                magit--status-repo-info info)))
+      (when info
+        (pcase-let ((`(,_dir ,top ,gdir ,bare) info))
+          (magit--refresh-cache-put (cons default-directory 'magit-toplevel) top)
+          (magit--refresh-cache-put (list default-directory 'magit-gitdir nil) gdir)
+          (magit--refresh-cache-put
+           (list default-directory 'magit-git-output
+                 '("rev-parse" "--is-bare-repository"))
+           (if bare "true\n" "false\n")))))))
+
+(defun magit-status--untracked-mode ()
+  (let ((val (or (and (local-variable-p 'magit-status-show-untracked-files)
+                      magit-status-show-untracked-files)
+                 (pcase (magit-get "--local" "status.showUntrackedFiles")
+                   ((or "no" "off" "false" "0") 'no)
+                   ((or "yes" "on" "true" "1") t)
+                   ("all" 'all))
+                 magit-status-show-untracked-files)))
+    (cond ((or (null val) (eq val 'no)) 'no)
+          ((eq val 'all) 'all)
+          (t 'normal))))
+
+(defun magit-status--nth-space-end (str n)
+  (let ((pos 0) (i 0))
+    (while (and pos (< i n))
+      (setq pos (string-search " " str pos))
+      (when pos
+        (setq pos (1+ pos)
+              i (1+ i))))
+    pos))
+
+(defun magit-status--parse-porcelain-v2 (output untracked-mode ign-sub)
+  (let ((records (split-string output "\0"))
+        oid head upstream ahead behind stash-count
+        untracked staged unstaged)
+    (while records
+      (let ((rec (pop records)))
+        (when (> (length rec) 1)
+          (pcase (aref rec 0)
+            (?#
+             (cond
+               ((string-prefix-p "# branch.oid " rec)
+                (let ((v (substring rec 13)))
+                  (setq oid (unless (equal v "(initial)") v))))
+               ((string-prefix-p "# branch.head " rec)
+                (let ((v (substring rec 14)))
+                  (setq head (unless (equal v "(detached)") v))))
+               ((string-prefix-p "# branch.upstream " rec)
+                (setq upstream (substring rec 18)))
+               ((string-prefix-p "# branch.ab " rec)
+                (when (string-match "\\+\\([0-9]+\\) -\\([0-9]+\\)" rec 12)
+                  (setq ahead  (string-to-number (match-str 1 rec))
+                        behind (string-to-number (match-str 2 rec)))))
+               ((string-prefix-p "# stash " rec)
+                (setq stash-count (string-to-number (substring rec 8))))))
+            (??
+             (push (substring rec 2) untracked))
+            (?1
+             (when-let ((ppos (magit-status--nth-space-end rec 8)))
+               (let ((x (aref rec 2))
+                     (y (aref rec 3))
+                     (sub (eq (aref rec 5) ?S))
+                     (path (substring rec ppos)))
+                 (unless (eq x ?.)
+                   (push (list (char-to-string x) sub path nil) staged))
+                 (unless (eq y ?.)
+                   (push (list (char-to-string y) sub path nil) unstaged)))))
+            (?2
+             (let* ((spos (magit-status--nth-space-end rec 8))
+                    (ppos (and spos (string-search " " rec spos)))
+                    (orig (pop records)))
+               (when (and spos ppos)
+                 (let ((x (aref rec 2))
+                       (y (aref rec 3))
+                       (sub (eq (aref rec 5) ?S))
+                       (xscore (substring rec spos ppos))
+                       (path (substring rec (1+ ppos))))
+                   (unless (eq x ?.)
+                     (push (list xscore sub orig path) staged))
+                   (unless (eq y ?.)
+                     (push (list (char-to-string y) sub path nil) unstaged))))))
+            (?u
+             (when-let ((ppos (magit-status--nth-space-end rec 10)))
+               (let ((xy (substring rec 2 4))
+                     (sub (eq (aref rec 5) ?S))
+                     (path (substring rec ppos)))
+                 (push (list xy sub path nil) staged)
+                 (push (list xy sub path nil) unstaged))))))))
+    (list :oid oid
+          :head head
+          :upstream upstream
+          :ahead ahead
+          :behind behind
+          :stash-count (or stash-count 0)
+          :untracked-mode untracked-mode
+          :ignore-submodules ign-sub
+          :untracked (nreverse untracked)
+          :staged (nreverse staged)
+          :unstaged (nreverse unstaged))))
+
+(defun magit-status--seed-porcelain-v2 (v2)
+  (when (and v2 magit--refresh-cache)
+    (magit--refresh-cache-put
+     (list default-directory 'magit-porcelain-v2) v2)
+    (let ((oid (plist-get v2 :oid))
+          (head (plist-get v2 :head))
+          (upstream (plist-get v2 :upstream))
+          (stash-count (plist-get v2 :stash-count)))
+      (magit--refresh-cache-put
+       (list default-directory 'magit-git-string '("rev-parse" "--verify" "HEAD"))
+       oid)
+      (magit--refresh-cache-put
+       (list default-directory 'magit-git-string '("symbolic-ref" "--short" "HEAD"))
+       head)
+      (when head
+        (magit--refresh-cache-put
+         (list default-directory 'magit-git-string
+               (list "rev-parse" "--verify" "--abbrev-ref"
+                     (concat head "@{upstream}")))
+         upstream))
+      (when (eql stash-count 0)
+        (magit--refresh-cache-put
+         (list default-directory 'magit-git-string
+               '("rev-parse" "--verify" "refs/stash"))
+         nil)))))
+
+(defun magit-status--porcelain-v2-args (untracked-mode ign-sub branch-p)
+  (delq nil
+        (list "status" "--porcelain=v2" "-z"
+              (and branch-p "--branch")
+              (and branch-p "--show-stash")
+              (pcase untracked-mode
+                ('no     "-uno")
+                ('all    "-uall")
+                (_       "-unormal"))
+              ign-sub)))
+
 (defun magit-status-refresh-buffer ()
-  (magit-git-exit-code "update-index" "--refresh")
+  (magit-status--seed-repo-info)
+  (if (and (not (magit-bare-repo-p))
+           (magit-git-version>= "2.14.0"))
+      (let* ((untracked-mode (magit-status--untracked-mode))
+             (ign-sub (seq-find (##string-prefix-p "--ignore-submodules=" %)
+                                magit-buffer-diff-args))
+             (args (magit-status--porcelain-v2-args untracked-mode ign-sub t)))
+        (magit--with-temp-process-buffer
+          (if (zerop (apply #'magit-git-insert args))
+              (magit-status--seed-porcelain-v2
+               (magit-status--parse-porcelain-v2
+                (buffer-string) untracked-mode ign-sub))
+            (magit-git-exit-code "update-index" "--refresh"))))
+    (magit-git-exit-code "update-index" "--refresh"))
   (setq magit-section-inhibit-markers 'delay)
   (magit-insert-section (status)
     (magit-run-section-hook 'magit-status-sections-hook)))

@@ -521,8 +521,14 @@ Then apply STASH, dropping it if it applies cleanly."
 If optional REF is non-nil, show reflog for that instead.
 If optional HEADING is non-nil, use that as section heading
 instead of \"Stashes:\"."
-  (let ((verified (magit-rev-verify ref))
-        (autostash (magit-rebase--get-state-lines "autostash")))
+  (let* ((v2 (and (equal ref "refs/stash")
+                  (magit--refresh-cache-get
+                   (list default-directory 'magit-porcelain-v2))))
+         (stash-cnt (and v2 (plist-get v2 :stash-count)))
+         (verified (if (integerp stash-cnt)
+                       (> stash-cnt 0)
+                     (magit-rev-verify ref)))
+         (autostash (magit-rebase--get-state-lines "autostash")))
     (when (or autostash verified)
       (magit-insert-section (stashes ref)
         (magit-insert-heading heading)
