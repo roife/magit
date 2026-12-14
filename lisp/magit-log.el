@@ -1277,15 +1277,10 @@ Type \\[magit-reset] to reset `HEAD' to the commit at point.
           "%%s"        ;  2 %s  msg
           "%s"))       ; \n ..  headers  magit-log-revision-headers-format
 
-(defun magit--insert-log (keep-error revs &optional args files)
-  "Insert a log section.
-Do not add this to a hook variable."
-  (declare (indent defun))
-  (setq magit-section-preserve-visibility t) ; TODO do it here?
-  (let ((magit-git-global-arguments
-         (remove "--literal-pathspecs" magit-git-global-arguments)))
-    (magit--git-wash (apply-partially #'magit-log-wash-log 'log) keep-error
-      "log"
+(defun magit-log--insert-args (revs &optional args files)
+  (flatten-tree
+   (list
+    "log"
       (format magit-log-heading-format
               (if (and (member "--left-right" args)
                        (not (member "--graph" args)))
@@ -1333,6 +1328,16 @@ Do not add this to a hook variable."
         (setq args (magit-diff--maybe-add-stat-arguments args))
         args)
       "--use-mailmap" "--no-prefix" revs "--" files)))
+
+(defun magit--insert-log (keep-error revs &optional args files)
+  "Insert a log section.
+Do not add this to a hook variable."
+  (declare (indent defun))
+  (setq magit-section-preserve-visibility t) ; TODO do it here?
+  (let ((magit-git-global-arguments
+         (remove "--literal-pathspecs" magit-git-global-arguments)))
+    (magit--git-wash (apply-partially #'magit-log-wash-log 'log) keep-error
+      (magit-log--insert-args revs args files))))
 
 (cl-defmethod magit-menu-common-value ((_section magit-commit-section))
   (or (magit-diff--region-range)

@@ -2583,6 +2583,15 @@ keymap is the parent of their keymaps."
     magit-buffer-diff-args "--"
     magit-buffer-diff-files))
 
+(defun magit-diff--build-diff-args (cmd args)
+  (unless (or (equal cmd "merge-tree")
+              (seq-some (##string-prefix-p "-C" %) args))
+    (push "--ita-visible-in-index" args))
+  (setq args (magit-diff--maybe-add-stat-arguments args))
+  (when (any (##string-prefix-p "--color-moved" %) args)
+    (push "--color=always" args))
+  (cons cmd args))
+
 (defun magit--insert-diff (keep-error &rest args)
   (declare (indent 1))
   (pcase-let ((`(,cmd . ,args)
@@ -2593,12 +2602,7 @@ keymap is the parent of their keymaps."
     ;; `magit-stage' can work with intent-to-add files (see #4026).
     ;; When "-C" is used don't add "--ita-visible-in-index" because
     ;; that renders the former ineffective (see ##5629).
-    (unless (or (equal cmd "merge-tree")
-                (seq-some (##string-prefix-p "-C" %) args))
-      (push "--ita-visible-in-index" args))
-    (setq args (magit-diff--maybe-add-stat-arguments args))
     (when (any (##string-prefix-p "--color-moved" %) args)
-      (push "--color=always" args)
       (setq magit-git-global-arguments
             (append magit-diff--reset-non-color-moved
                     magit-git-global-arguments)))
@@ -2606,7 +2610,7 @@ keymap is the parent of their keymaps."
         (if (member "--no-index" args)
             'wash-anyway
           (or keep-error t))
-      cmd args)))
+      (magit-diff--build-diff-args cmd args))))
 
 (defun magit-diff--maybe-add-stat-arguments (args)
   (if (member "--stat" args)

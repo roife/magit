@@ -650,20 +650,228 @@ Type \\[magit-commit] to create a commit.
                 (_       "-unormal"))
               ign-sub)))
 
+(defvar-local magit--status-last-untracked-mode nil)
+
+(defun magit-status--prefetch-file-diff-specs (v2)
+  "Build parallel prefetch specs for visible lazy files or eager diffs."
+  (let* ((no-lit (remove "--literal-pathspecs" magit-git-global-arguments))
+         (ita-arg (unless (seq-some (##string-prefix-p "-C" %)
+                                    magit-buffer-diff-args)
+                    "--ita-visible-in-index"))
+         (specs nil))
+    (cond
+      ((magit-diff--use-lazy-file-diffs-p)
+       (when (and v2 magit-section-preserve-visibility
+                  magit-section-visibility-cache)
+         (pcase-dolist (`(,cached ,slot ,stype)
+                        '((nil :unstaged unstaged)
+                          (t   :staged   staged)))
+           (pcase-dolist (`(,status ,sub ,p1 ,p2) (plist-get v2 slot))
+             (let* ((code (and (> (length status) 0) (aref status 0)))
+                    (file (or p2 p1))
+                    (orig (and p2 (not (equal p1 p2)) p1)))
+               (when (and (not sub)
+                          (not (memq code '(?U ?T nil)))
+                          (not (string-search "U" status))
+                          (eq (cdr (assoc `((file . ,file) (,stype) (status))
+                                          magit-section-visibility-cache))
+                              'show))
+                 (let ((args (flatten-tree
+                              (list "diff" (and cached "--cached") ita-arg
+                                    magit-buffer-diff-args "--no-prefix" "--"
+                                    (if orig (list orig file) (list file))))))
+                   (push (list (cons 'git-insert args) args no-lit) specs))))))))
+      (t
+       (let ((gargs (if (any (##string-prefix-p "--color-moved" %)
+                             magit-buffer-diff-args)
+                        (append magit-diff--reset-non-color-moved no-lit)
+                      no-lit)))
+         (when (and (memq 'magit-insert-unstaged-changes magit-status-sections-hook)
+                    (or (not v2) magit-buffer-diff-files (plist-get v2 :unstaged)))
+           (let ((args (magit-diff--build-diff-args
+                        "diff"
+                        (flatten-tree (list magit-buffer-diff-args "--no-prefix"
+                                            "--" magit-buffer-diff-files)))))
+             (push (list (cons 'git-insert args) args gargs) specs)))
+         (when (and (memq 'magit-insert-staged-changes magit-status-sections-hook)
+                    (or (not v2) magit-buffer-diff-files (plist-get v2 :staged)))
+           (let ((args (magit-diff--build-diff-args
+                        "diff"
+                        (flatten-tree (list "--cached" magit-buffer-diff-args
+                                            "--no-prefix" "--"
+                                            magit-buffer-diff-files)))))
+             (push (list (cons 'git-insert args) args gargs) specs))))))
+    specs))
+
+(defun magit-status--prefetch-all ()
+  "Prefetch independent read-only Git queries in two parallel waves."
+  (let* ((info magit--status-repo-info)
+         (gdir (nth 2 info))
+         (bare (nth 3 info))
+         (ign-sub (seq-find (##string-prefix-p "--ignore-submodules=" %)
+                            magit-buffer-diff-args))
+         (u-guess (or (and (local-variable-p 'magit-status-show-untracked-files)
+                           (cond ((or (null magit-status-show-untracked-files)
+                                      (eq magit-status-show-untracked-files 'no))
+                                  'no)
+                                 ((eq magit-status-show-untracked-files 'all) 'all)
+                                 (t 'normal)))
+                      magit--status-last-untracked-mode
+                      (cond ((or (null magit-status-show-untracked-files)
+                                 (eq magit-status-show-untracked-files 'no))
+                             'no)
+                            ((eq magit-status-show-untracked-files 'all) 'all)
+                            (t 'normal))))
+         (cfg-args (if (magit-git-version>= "2.26")
+                       '("config" "--list" "--show-scope" "-z")
+                     '("config" "--list" "-z")))
+         (status-args (magit-status--porcelain-v2-args u-guess ign-sub t))
+         (want-tags-hdr (memq 'magit-insert-tags-header magit-status-headers-hook))
+         (want-stash (and (memq 'magit-insert-stashes magit-status-sections-hook)
+                          gdir
+                          (or (file-exists-p (expand-file-name "refs/stash" gdir))
+                              (file-exists-p (expand-file-name "packed-refs" gdir)))))
+         (stash-args '("reflog" "--format=%gd%x00%aN%x00%at%x00%gs" "refs/stash"))
+         (tags-args '("for-each-ref" "--format=%(refname:short)" "refs/tags"))
+         (wave1-specs
+          (delq nil
+                (list (list 'config cfg-args)
+                      (list 'status status-args)
+                      (and want-tags-hdr
+                           (list 'desc-cur '("describe" "--long" "--tags")))
+                      (and want-tags-hdr
+                           (list 'desc-next '("describe" "--contains" "HEAD")))
+                      (and want-stash
+                           (list 'stash stash-args))
+                      (list 'tags tags-args))))
+         (wave1 (and (not bare) (magit--run-git-parallel wave1-specs)))
+         (v2 nil))
+    ;; Process Wave 1 results
+    (pcase-dolist (`(,key ,exit . ,out) wave1)
+      (pcase key
+        ('config
+         (when (zerop exit)
+           (magit--refresh-cache-put
+            (list default-directory 'magit-git-insert cfg-args)
+            (cons exit out))))
+        ('status
+         (when (zerop exit)
+           (setq v2 (magit-status--parse-porcelain-v2 out u-guess ign-sub))
+           (magit-status--seed-porcelain-v2 v2)))
+        ('desc-cur
+         (magit--refresh-cache-put
+          (list default-directory 'magit-git-str '("describe" "--long" "--tags"))
+          (and (zerop exit) (> (length out) 0)
+               (substring out 0 (string-search "\n" out)))))
+        ('desc-next
+         (magit--refresh-cache-put
+          (list default-directory 'magit-git-str '("describe" "--contains" "HEAD"))
+          (and (zerop exit) (> (length out) 0)
+               (substring out 0 (string-search "\n" out)))))
+        ('stash
+         (when (zerop exit)
+           (magit--refresh-cache-put
+            (list default-directory 'magit-git-insert stash-args)
+            (cons exit out))))
+        ('tags
+         (when (zerop exit)
+           (magit--refresh-cache-put
+            (list default-directory 'magit-git-insert tags-args)
+            (cons exit out))))))
+    ;; Remember actual untracked mode from config for future refreshes
+    (setq magit--status-last-untracked-mode (magit-status--untracked-mode))
+    ;; Build Wave 2: header log + unpushed/unpulled/recent logs + diffs in parallel
+    (when v2
+      (let* ((oid (plist-get v2 :oid))
+             (upstream (plist-get v2 :upstream))
+             (ahead (plist-get v2 :ahead))
+             (behind (plist-get v2 :behind))
+             (no-lit (remove "--literal-pathspecs" magit-git-global-arguments))
+             (wave2-specs (magit-status--prefetch-file-diff-specs v2)))
+        ;; Combined header commit subjects (HEAD + upstream in 1 call)
+        (when (and oid (memq 'magit-insert-head-branch-header
+                             magit-status-headers-hook))
+          (let ((revs (if (and upstream
+                               (memq 'magit-insert-upstream-branch-header
+                                     magit-status-headers-hook))
+                          (list "HEAD^{commit}" (concat upstream "^{commit}"))
+                        (list "HEAD^{commit}"))))
+            (push (list 'hdr-log
+                        `("log" "--no-walk=unsorted" "--format=%H%x00%h%x00%s"
+                          ,@revs "--"))
+                  wave2-specs)))
+        ;; Unpushed / Recent log
+        (when (and oid
+                   (or (memq 'magit-insert-unpushed-to-upstream-or-recent
+                             magit-status-sections-hook)
+                       (memq 'magit-insert-unpushed-to-upstream
+                             magit-status-sections-hook)))
+          (cond
+            ((and upstream (integerp ahead) (> ahead 0))
+             (let ((largs (magit-log--insert-args "@{upstream}.."
+                                                  magit-buffer-log-args)))
+               (push (list (cons 'git-insert largs) largs no-lit) wave2-specs)))
+            ((and (memq 'magit-insert-unpushed-to-upstream-or-recent
+                        magit-status-sections-hook)
+                  (or (not upstream) (eql ahead 0))
+                  (not (member "--graph" magit-buffer-log-args)))
+             (let ((largs (magit-log--insert-args
+                           nil
+                           (cons (format "-n%d" magit-log-section-commit-count)
+                                 (seq-remove (##string-prefix-p "-n" %)
+                                             magit-buffer-log-args)))))
+               (push (list (cons 'git-insert largs) largs no-lit) wave2-specs)))))
+        ;; Unpulled log
+        (when (and oid upstream (integerp behind) (> behind 0)
+                   (memq 'magit-insert-unpulled-from-upstream
+                         magit-status-sections-hook))
+          (let ((largs (magit-log--insert-args "..@{upstream}"
+                                               magit-buffer-log-args)))
+            (push (list (cons 'git-insert largs) largs no-lit) wave2-specs)))
+        ;; Execute Wave 2 in parallel
+        (when wave2-specs
+          (pcase-dolist (`(,key ,exit . ,out)
+                         (magit--run-git-parallel wave2-specs))
+            (cond
+              ((eq key 'hdr-log)
+               (when (zerop exit)
+                 (let ((lines (split-string out "\n" t))
+                       head-pair up-pair)
+                   (dolist (line lines)
+                     (pcase (split-string line "\0")
+                       (`(,h ,s ,msg)
+                        (if (equal h oid)
+                            (setq head-pair (cons s msg))
+                          (setq up-pair (cons s msg))))))
+                   (when (and head-pair (not up-pair) upstream (= (length lines) 1))
+                     ;; HEAD and upstream point to the same commit.
+                     (setq up-pair head-pair))
+                   (when head-pair
+                     (magit--refresh-cache-put
+                      (list default-directory 'magit-git-string
+                            '("log" "--no-walk" "--format=%h %s" "HEAD^{commit}" "--"))
+                      (concat (car head-pair) " " (cdr head-pair))))
+                   (when up-pair
+                     (let ((up-ref (concat upstream "^{commit}")))
+                       (magit--refresh-cache-put
+                        (list default-directory 'magit-git-string
+                              (list "log" "--no-walk" "--format=%s" up-ref "--"))
+                        (cdr up-pair))
+                       (magit--refresh-cache-put
+                        (list default-directory 'magit-git-string
+                              (list "log" "--no-walk" "--format=%h%x00%s" up-ref "--"))
+                        (concat (car up-pair) "\0" (cdr up-pair))))))))
+              ((and (consp key) (eq (car key) 'git-insert) (zerop exit))
+               (magit--refresh-cache-put
+                (list default-directory 'magit-git-insert (cdr key))
+                (cons exit out))))))))
+    v2))
+
 (defun magit-status-refresh-buffer ()
   (magit-status--seed-repo-info)
-  (if (and (not (magit-bare-repo-p))
-           (magit-git-version>= "2.14.0"))
-      (let* ((untracked-mode (magit-status--untracked-mode))
-             (ign-sub (seq-find (##string-prefix-p "--ignore-submodules=" %)
-                                magit-buffer-diff-args))
-             (args (magit-status--porcelain-v2-args untracked-mode ign-sub t)))
-        (magit--with-temp-process-buffer
-          (if (zerop (apply #'magit-git-insert args))
-              (magit-status--seed-porcelain-v2
-               (magit-status--parse-porcelain-v2
-                (buffer-string) untracked-mode ign-sub))
-            (magit-git-exit-code "update-index" "--refresh"))))
+  (unless (and (not (magit-bare-repo-p))
+               (magit-git-version>= "2.14.0")
+               (magit-status--prefetch-all))
     (magit-git-exit-code "update-index" "--refresh"))
   (setq magit-section-inhibit-markers 'delay)
   (magit-insert-section (status)
