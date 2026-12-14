@@ -865,7 +865,8 @@ function is mostly intended as a proof-of-concept."
       (magit-repository-local-set
        'nested-repos
        (mapcar (##file-name-directory (substring % 2))
-               (process-lines "find" "-name" ".git" "-mindepth" "2"))))
+               (process-lines "find" "." "-path" "./.git" "-prune"
+                              "-o" "-name" ".git" "-prune" "-print"))))
     (when-let ((repos (magit-repository-local-get 'nested-repos)))
       (magit-insert-section (repos repos t)
         (magit-insert-heading

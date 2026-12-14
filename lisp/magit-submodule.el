@@ -467,7 +467,8 @@ whether they are wrapped in an additional section."
       (magit--insert-modules))))
 
 (defun magit--insert-modules (&optional _section)
-  (magit-run-section-hook 'magit-module-sections-hook))
+  (let ((magit--refresh-cache (or magit--refresh-cache (list (cons 0 0)))))
+    (magit-run-section-hook 'magit-module-sections-hook)))
 
 ;;;###autoload
 (defun magit-insert-modules-overview ()
@@ -482,40 +483,42 @@ or, failing that, the abbreviated HEAD commit hash."
                             'font-lock-face 'magit-section-heading)
                 (length modules)))
       (magit-insert-section-body
-        (magit--insert-modules-overview)))))
+        (magit--insert-modules-overview nil modules)))))
 
 (defvar magit-modules-overview-align-numbers t)
 
 (defun magit--insert-modules-overview (&optional _section repos)
-  (magit-with-toplevel
-    (let* ((modules (or repos (magit-list-module-paths)))
-           (path-format (format "%%-%ds "
-                                (min (apply #'max (mapcar #'length modules))
-                                     (/ (window-width) 2))))
-           (branch-format (format "%%-%ds " (min 25 (/ (window-width) 3)))))
-      (dolist (module modules)
-        (let ((default-directory
-               (expand-file-name (file-name-as-directory module))))
-          (magit-insert-section (module module t)
-            (insert (propertize (format path-format module)
-                                'font-lock-face 'magit-diff-file-heading))
-            (if (not (file-exists-p ".git"))
-                (insert "(unpopulated)")
-              (insert
-               (format
-                branch-format
-                (if-let ((branch (magit-get-current-branch)))
-                    (propertize branch 'font-lock-face 'magit-branch-local)
-                  (propertize "(detached)" 'font-lock-face 'warning))))
-              (cond-let
-                ([desc (magit-git-string "describe" "--tags")]
-                 (when (and magit-modules-overview-align-numbers
-                            (string-match-p "\\`[0-9]" desc))
-                   (insert ?\s))
-                 (insert (propertize desc 'font-lock-face 'magit-tag)))
-                ([abbrev (magit-rev-format "%h")]
-                 (insert (propertize abbrev 'font-lock-face 'magit-hash)))))
-            (insert ?\n))))))
+  (let ((magit--refresh-cache (or magit--refresh-cache (list (cons 0 0)))))
+    (magit-with-toplevel
+      (let* ((modules (or repos (magit-list-module-paths)))
+             (path-format (format "%%-%ds "
+                                  (min (apply #'max (mapcar #'length modules))
+                                       (/ (window-width) 2))))
+             (branch-format (format "%%-%ds " (min 25 (/ (window-width) 3)))))
+        (dolist (module modules)
+          (let ((default-directory
+                 (expand-file-name (file-name-as-directory module)))
+                (magit--refresh-cache (list (cons 0 0))))
+            (magit-insert-section (module module t)
+              (insert (propertize (format path-format module)
+                                  'font-lock-face 'magit-diff-file-heading))
+              (if (not (file-exists-p ".git"))
+                  (insert "(unpopulated)")
+                (insert
+                 (format
+                  branch-format
+                  (if-let ((branch (magit-get-current-branch)))
+                      (propertize branch 'font-lock-face 'magit-branch-local)
+                    (propertize "(detached)" 'font-lock-face 'warning))))
+                (cond-let
+                  ([desc (magit-git-string "describe" "--tags")]
+                   (when (and magit-modules-overview-align-numbers
+                              (string-match-p "\\`[0-9]" desc))
+                     (insert ?\s))
+                   (insert (propertize desc 'font-lock-face 'magit-tag)))
+                  ([abbrev (magit-rev-format "%h")]
+                   (insert (propertize abbrev 'font-lock-face 'magit-hash)))))
+              (insert ?\n)))))))
   (insert ?\n))
 
 (defvar-keymap magit-modules-section-map
@@ -609,39 +612,42 @@ These sections can be expanded to show the respective commits."
                     'font-lock-face 'magit-branch-remote)
         ":")
       (dolist (module modules)
-        (when-let*
-            ((default-directory (expand-file-name module))
-             (_(file-exists-p (expand-file-name ".git")))
-             (range (cond-let
-                      ((not (string-match "@{push}" range)) range)
-                      ([branch (save-match-data (magit-get-push-branch))]
-                       (replace-match branch t t range))))
-             (all-tags " ")
-             (lines (mapcar (lambda (line)
-                              (pcase-let*
-                                  ((`(,rev ,msg ,tags)
-                                    (split-string line ""))
-                                   (tags (and (not (equal tags ""))
-                                              (magit-format-ref-labels tags))))
-                                (setq all-tags (concat all-tags tags))
-                                (list rev msg tags)))
-                            (magit-git-lines
-                             "log" "--format=%h%x0c%s%x0c%D"
-                             "--decorate=full" "--decorate-refs=refs/tags/"
-                             range)))
-             (count (length lines))
-             (_(> count 0)))
-          (magit-insert-section
-              ( module module t
-                :range range)
-            (magit-insert-heading count
-              (propertize module 'font-lock-face 'magit-diff-file-heading)
-              (and (not (equal all-tags " ")) all-tags))
-            (pcase-dolist (`(,rev ,msg ,tags) lines)
-              (magit-insert-section (module-commit rev t)
-                (insert (propertize rev 'font-lock-face 'magit-hash) " "
-                        (if tags (concat tags " ") "")
-                        (magit-log--wash-summary msg) "\n"))))))
+        (let ((magit--refresh-cache (list (cons 0 0))))
+          (when-let*
+              ((default-directory (expand-file-name module))
+               (_(file-exists-p (expand-file-name ".git")))
+               (range (cond-let
+                        ((not (string-match "@{push}" range)) range)
+                        ([branch (save-match-data (magit-get-push-branch))]
+                         (replace-match branch t t range))))
+               (tag-parts nil)
+               (lines (mapcar (lambda (line)
+                                (pcase-let*
+                                    ((`(,rev ,msg ,tags)
+                                      (split-string line ""))
+                                     (tags (and (not (equal tags ""))
+                                                (magit-format-ref-labels tags))))
+                                  (when tags
+                                    (push tags tag-parts))
+                                  (list rev msg tags)))
+                              (magit-git-lines
+                               "log" "--format=%h%x0c%s%x0c%D"
+                               "--decorate=full" "--decorate-refs=refs/tags/"
+                               range)))
+               (count (length lines))
+               (_(> count 0)))
+            (magit-insert-section
+                ( module module t
+                  :range range)
+              (magit-insert-heading count
+                (propertize module 'font-lock-face 'magit-diff-file-heading)
+                (and tag-parts
+                     (apply #'concat " " (nreverse tag-parts))))
+              (pcase-dolist (`(,rev ,msg ,tags) lines)
+                (magit-insert-section (module-commit rev t)
+                  (insert (propertize rev 'font-lock-face 'magit-hash) " "
+                          (if tags (concat tags " ") "")
+                          (magit-log--wash-summary msg) "\n")))))))
       (magit-cancel-section 'if-empty)
       (insert ?\n))))
 

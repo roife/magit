@@ -1286,11 +1286,23 @@ Note that refreshing a Magit buffer is done by re-creating its
 contents from scratch, which can be slow in large repositories.
 If you are not satisfied with Magit's performance, then you
 should obviously not add this function to that hook."
-  (when-let ((_(not magit-inhibit-refresh))
-             (_(magit-inside-worktree-p t))
-             (buf (ignore-errors (magit-get-mode-buffer 'magit-status-mode))))
-    (cl-pushnew buf magit-after-save-refresh-buffers)
-    (add-hook 'post-command-hook #'magit-after-save-refresh-buffers)))
+  (unless magit-inhibit-refresh
+    (let* ((remote (file-remote-p default-directory))
+           (has-status
+            (seq-some (lambda (buf)
+                        (and (eq (buffer-local-value 'major-mode buf)
+                                 'magit-status-mode)
+                             (equal (file-remote-p
+                                     (buffer-local-value 'default-directory buf))
+                                    remote)))
+                      (buffer-list))))
+      (when has-status
+        (let ((magit--refresh-cache (or magit--refresh-cache (list (cons 0 0)))))
+          (when-let ((_(magit-inside-worktree-p t))
+                     (buf (ignore-errors
+                            (magit-get-mode-buffer 'magit-status-mode))))
+            (cl-pushnew buf magit-after-save-refresh-buffers)
+            (add-hook 'post-command-hook #'magit-after-save-refresh-buffers)))))))
 
 (defun magit-maybe-save-repository-buffers ()
   "Maybe save file-visiting buffers belonging to the current repository.

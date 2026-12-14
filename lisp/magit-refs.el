@@ -323,8 +323,10 @@ Type \\[magit-reset] to reset `HEAD' to the commit at point.
   (magit-set-header-line-format
    (format "%s %s" magit-buffer-refs-upstream
            (string-join magit-buffer-refs-args " ")))
-  (magit-insert-section (branchbuf)
-    (magit-run-section-hook 'magit-refs-sections-hook))
+  (let ((magit-section-inhibit-markers 'delay)
+        (magit-section-insert-in-reverse t))
+    (magit-insert-section (branchbuf)
+      (magit-run-section-hook 'magit-refs-sections-hook)))
   (add-hook 'kill-buffer-hook #'magit-preserve-section-visibility-cache))
 
 (cl-defmethod magit-buffer-value (&context (major-mode magit-refs-mode))
@@ -541,20 +543,46 @@ line is inserted at all."
         (insert (string-join (cdr desc) "\n"))
         (insert "\n\n")))))
 
+(defun magit-refs--ahead-behind-format-p (&optional tag-p)
+  (and (if tag-p
+           (eq magit-refs-show-commit-count 'all)
+         magit-refs-show-commit-count)
+       (stringp magit-buffer-refs-upstream)
+       (not (string-search ")" magit-buffer-refs-upstream))
+       (magit-git-version>= "2.36.0")))
+
+(defun magit-refs--direct-margin-p ()
+  (and (magit--right-margin-active)
+       (not (file-exists-p ".mailmap"))
+       (not (magit-get "mailmap.file"))
+       (not (magit-get "mailmap.blob"))))
+
 (defun magit-insert-tags ()
   "Insert sections showing all tags."
-  (when-let ((tags (magit-git-lines "tag" "--list" "-n" magit-buffer-refs-args)))
-    (let ((_head (magit-rev-parse "HEAD")))
+  (let* ((use-ab (magit-refs--ahead-behind-format-p t))
+         (tags (if use-ab
+                   (magit-git-lines
+                    "tag" "--list"
+                    (format "--format=%%(refname:short)%%00%%(contents:subject)%%00%%(ahead-behind:%s)"
+                            magit-buffer-refs-upstream)
+                    magit-buffer-refs-args)
+                 (magit-git-lines "tag" "--list" "-n" magit-buffer-refs-args))))
+    (when tags
       (magit-insert-section (tags)
         (magit-insert-heading (length tags) "Tags")
-        (dolist (tag tags)
-          (string-match "^\\([^ \t]+\\)[ \t]+\\([^ \t\n].*\\)?" tag)
-          (let ((tag (match-str 1 tag))
-                (msg (match-str 2 tag)))
+        (dolist (entry tags)
+          (let (tag msg ab)
+            (if use-ab
+                (pcase-setq `(,tag ,msg ,ab) (split-string entry "\0"))
+              (string-match "^\\([^ \t]+\\)[ \t]+\\([^ \t\n].*\\)?" entry)
+              (setq tag (match-str 1 entry)
+                    msg (match-str 2 entry)))
+            (when (equal msg "")
+              (setq msg nil))
             (when (magit-refs--insert-refname-p tag)
               (magit-insert-section (tag tag t)
                 (magit-insert-heading
-                  (magit-refs--format-focus-column tag 'tag)
+                  (magit-refs--format-focus-column tag 'tag ab)
                   (propertize tag 'font-lock-face 'magit-tag)
                   (make-string
                    (max 1 (- (if (consp magit-refs-primary-column-width)
@@ -571,70 +599,91 @@ line is inserted at all."
 
 (defun magit-insert-remote-branches ()
   "Insert sections showing all remote-tracking branches."
-  (dolist (remote (magit-list-remotes))
-    (magit-insert-section (remote remote)
-      (magit-insert-heading
-        (let ((pull (magit-get "remote" remote "url"))
-              (push (magit-get "remote" remote "pushurl")))
-          (format (propertize "Remote %s (%s):"
-                              'font-lock-face 'magit-section-heading)
-                  (propertize remote 'font-lock-face 'magit-branch-remote)
-                  (concat pull (and pull push ", ") push))))
-      (let (head)
-        (dolist (line (magit-git-lines "for-each-ref" "--format=\
-%(symref:short)%00%(refname:short)%00%(refname)%00%(subject)"
-                                       (concat "refs/remotes/" remote)
-                                       magit-buffer-refs-args))
-          (pcase-let ((`(,head-branch ,branch ,ref ,msg)
-                       (cl-substitute nil ""
-                                      (split-string line "\0")
-                                      :test #'equal)))
-            (cond
-              (head-branch
-               ;; Note: Use `ref' instead of `branch' for the check
-               ;; below because 'refname:short' shortens the remote
-               ;; HEAD to '<remote>' instead of '<remote>/HEAD' as of
-               ;; Git v2.40.0.
-               (cl-assert
-                (equal ref (concat "refs/remotes/" remote "/HEAD")))
-               (setq head head-branch))
-              ((not (equal ref (concat "refs/remotes/" remote "/HEAD")))
-               ;; ^ Skip mis-configured remotes where HEAD is not a
-               ;; symref.  See #5092.
-               (when (magit-refs--insert-refname-p branch)
-                 (magit-insert-section (branch branch t)
-                   (let ((headp (equal branch head))
-                         (abbrev (if magit-refs-show-remote-prefix
-                                     branch
-                                   (substring branch (1+ (length remote))))))
-                     (magit-insert-heading
-                       (magit-refs--format-focus-column branch)
-                       (magit-refs--propertize-branch
-                        abbrev ref (and headp 'magit-branch-remote-head))
-                       (make-string
-                        (max 1 (- (if (consp magit-refs-primary-column-width)
-                                      (car magit-refs-primary-column-width)
-                                    magit-refs-primary-column-width)
-                                  (length abbrev)))
-                        ?\s)
-                       (and msg (magit-log--wash-summary msg))))
-                   (magit-refs--maybe-format-margin branch)
-                   (magit-refs--insert-cherry-commits branch))))))))
-      (insert ?\n)
-      (magit-make-margin-overlay))))
+  (when-let ((remotes (magit-list-remotes)))
+    (let* ((use-ab (magit-refs--ahead-behind-format-p))
+           (use-margin (magit-refs--direct-margin-p))
+           (fmt (concat "--format=\
+%(symref:short)%00%(refname:short)%00%(refname)%00%(subject)%00"
+                        (if use-ab
+                            (format "%%(ahead-behind:%s)"
+                                    magit-buffer-refs-upstream)
+                          "")
+                        (if use-margin
+                            "%00%(committername)%00%(committerdate:unix)"
+                          "%00%00")))
+           (by-remote (make-hash-table :test #'equal))
+           (prefixes (mapcar (##cons (concat "refs/remotes/" % "/") %)
+                             (sort (copy-sequence remotes)
+                                   (lambda (a b) (> (length a) (length b)))))))
+      (dolist (line (magit-git-lines "for-each-ref" fmt
+                                     "refs/remotes"
+                                     magit-buffer-refs-args))
+        (let* ((parts (cl-substitute nil "" (split-string line "\0")
+                                     :test #'equal))
+               (ref (nth 2 parts)))
+          (when-let ((entry (and ref
+                                 (seq-find (##string-prefix-p (car %) ref)
+                                           prefixes))))
+            (push parts (gethash (cdr entry) by-remote)))))
+      (dolist (remote remotes)
+        (magit-insert-section (remote remote)
+          (magit-insert-heading
+            (let ((pull (magit-get "remote" remote "url"))
+                  (push (magit-get "remote" remote "pushurl")))
+              (format (propertize "Remote %s (%s):"
+                                  'font-lock-face 'magit-section-heading)
+                      (propertize remote 'font-lock-face 'magit-branch-remote)
+                      (concat pull (and pull push ", ") push))))
+          (let (head)
+            (dolist (parts (nreverse (gethash remote by-remote)))
+              (pcase-let ((`(,head-branch ,branch ,ref ,msg ,ab ,author ,date)
+                           parts))
+                (cond
+                  (head-branch
+                   ;; Note: Use `ref' instead of `branch' for the check
+                   ;; below because 'refname:short' shortens the remote
+                   ;; HEAD to '<remote>' instead of '<remote>/HEAD' as of
+                   ;; Git v2.40.0.
+                   (cl-assert
+                    (equal ref (concat "refs/remotes/" remote "/HEAD")))
+                   (setq head head-branch))
+                  ((not (equal ref (concat "refs/remotes/" remote "/HEAD")))
+                   ;; ^ Skip mis-configured remotes where HEAD is not a
+                   ;; symref.  See #5092.
+                   (when (magit-refs--insert-refname-p branch)
+                     (magit-insert-section (branch branch t)
+                       (let ((headp (equal branch head))
+                             (abbrev (if magit-refs-show-remote-prefix
+                                         branch
+                                       (substring branch (1+ (length remote))))))
+                         (magit-insert-heading
+                           (magit-refs--format-focus-column branch nil ab)
+                           (magit-refs--propertize-branch
+                            abbrev ref (and headp 'magit-branch-remote-head))
+                           (make-string
+                            (max 1 (- (if (consp magit-refs-primary-column-width)
+                                          (car magit-refs-primary-column-width)
+                                        magit-refs-primary-column-width)
+                                      (length abbrev)))
+                            ?\s)
+                           (and msg (magit-log--wash-summary msg))))
+                       (magit-refs--maybe-format-margin branch author date)
+                       (magit-refs--insert-cherry-commits branch))))))))
+          (insert ?\n)
+          (magit-make-margin-overlay))))))
 
 (defun magit-insert-local-branches ()
   "Insert sections showing all local branches."
   (magit-insert-section (local nil)
     (magit-insert-heading t "Branches")
     (dolist (line (magit-refs--format-local-branches))
-      (pcase-let ((`(,branch . ,strings) line))
+      (pcase-let ((`(,branch ,author ,date . ,strings) line))
         (magit-insert-section
             ((eval (if branch 'branch 'commit))
              (or branch (magit-rev-parse "HEAD"))
              t)
           (apply #'magit-insert-heading strings)
-          (magit-refs--maybe-format-margin branch)
+          (magit-refs--maybe-format-margin branch author date)
           (magit-refs--insert-cherry-commits branch))))
     (insert ?\n)
     (magit-make-margin-overlay)))
@@ -654,20 +703,35 @@ line is inserted at all."
       (magit-make-margin-overlay))))
 
 (defun magit-refs--format-local-branches ()
-  (let ((lines (seq-keep #'magit-refs--format-local-branch
-                         (magit-git-lines
-                          "for-each-ref"
-                          (concat "--format=\
+  (let* ((use-ab (magit-refs--ahead-behind-format-p))
+         (use-margin (magit-refs--direct-margin-p))
+         (remote-refs
+          (when magit-refs-show-push-remote
+            (let ((ht (make-hash-table :test #'equal)))
+              (dolist (ref (magit-list-refs "refs/remotes/"))
+                (puthash ref t ht))
+              ht)))
+         (lines (seq-keep (##magit-refs--format-local-branch % remote-refs)
+                          (magit-git-lines
+                           "for-each-ref"
+                           (concat "--format=\
 %(HEAD)%00%(refname:short)%00%(refname)%00\
 %(upstream:short)%00%(upstream)%00%(upstream:track)%00"
-                                  (if magit-refs-show-push-remote "\
-%(push:remotename)%00%(push)%00%(push:track)%00%(subject)"
-                                    "%00%00%00%(subject)"))
-                          "refs/heads"
-                          magit-buffer-refs-args))))
+                                   (if magit-refs-show-push-remote "\
+%(push:remotename)%00%(push)%00%(push:track)%00%(subject)%00"
+                                     "%00%00%00%(subject)%00")
+                                   (if use-ab
+                                       (format "%%(ahead-behind:%s)"
+                                               magit-buffer-refs-upstream)
+                                     "")
+                                   (if use-margin
+                                       "%00%(committername)%00%(committerdate:unix)"
+                                     "%00%00"))
+                           "refs/heads"
+                           magit-buffer-refs-args))))
     (unless (magit-get-current-branch)
       (push (magit-refs--format-local-branch
-             (concat "*\0\0\0\0\0\0\0\0" (magit-rev-format "%s")))
+             (concat "*\0\0\0\0\0\0\0\0" (magit-rev-format "%s") "\0\0\0"))
             lines))
     (setq-local magit-refs-primary-column-width
                 (let ((def (default-value 'magit-refs-primary-column-width)))
@@ -675,10 +739,10 @@ line is inserted at all."
                       def
                     (pcase-let ((`(,min . ,max) def))
                       (min max (apply #'max min (mapcar #'car lines)))))))
-    (mapcar (pcase-lambda (`( ,_ ,branch ,focus
+    (mapcar (pcase-lambda (`( ,_ ,branch ,author ,date ,focus
                    ,branch-desc ,u:ahead ,p:ahead
                    ,u:behind ,upstream ,p:behind ,msg))
-              (list branch focus branch-desc u:ahead p:ahead
+              (list branch author date focus branch-desc u:ahead p:ahead
                     (make-string (max 1 (- magit-refs-primary-column-width
                                            (length (concat branch-desc
                                                            u:ahead
@@ -688,17 +752,20 @@ line is inserted at all."
                     u:behind upstream p:behind msg))
             lines)))
 
-(defun magit-refs--format-local-branch (line)
+(defun magit-refs--format-local-branch (line &optional remote-refs)
   (pcase-let ((`(,head ,branch ,ref ,upstream ,u:ref ,u:track
-                       ,push ,p:ref ,p:track ,msg)
+                       ,push ,p:ref ,p:track ,msg ,ab ,author ,date)
                (cl-substitute nil "" (split-string line "\0") :test #'equal)))
     (when (or (not branch)
               (magit-refs--insert-refname-p branch))
       (let* ((headp (equal head "*"))
              (pushp (and push
                          magit-refs-show-push-remote
-                         (magit-rev-verify p:ref)
-                         (not (equal p:ref u:ref))))
+                         (not (equal p:ref u:ref))
+                         (if (and remote-refs p:ref
+                                  (string-prefix-p "refs/remotes/" p:ref))
+                             (gethash p:ref remote-refs)
+                           (magit-rev-verify p:ref))))
              (branch-pretty
               (if branch
                   (magit-refs--propertize-branch
@@ -733,8 +800,8 @@ line is inserted at all."
                                      (and magit-refs-pad-commit-counts " "))
                              'magit-dimmed))))
         (list (1+ (length (concat branch-pretty u:ahead p:ahead u:behind)))
-              branch
-              (magit-refs--format-focus-column branch headp)
+              branch author date
+              (magit-refs--format-focus-column branch headp ab)
               branch-pretty u:ahead p:ahead
               u:behind
               (and upstream
@@ -752,7 +819,7 @@ line is inserted at all."
                   (magit--propertize-face desc 'bold)
                 (and msg (magit-log--wash-summary msg))))))))
 
-(defun magit-refs--format-focus-column (ref &optional type)
+(defun magit-refs--format-focus-column (ref &optional type ahead-behind)
   (let ((focus magit-buffer-refs-upstream)
         (width (if magit-refs-show-commit-count
                    magit-refs-focus-column-width
@@ -769,7 +836,12 @@ line is inserted at all."
                 (eq magit-refs-show-commit-count 'all)
               magit-refs-show-commit-count)
             (pcase-let ((`(,behind ,ahead)
-                         (magit-rev-diff-count magit-buffer-refs-upstream ref)))
+                         (if (and ahead-behind
+                                  (string-match "\\`\\([0-9]+\\) \\([0-9]+\\)\\'"
+                                                ahead-behind))
+                             (list (string-to-number (match-str 2 ahead-behind))
+                                   (string-to-number (match-str 1 ahead-behind)))
+                           (magit-rev-diff-count magit-buffer-refs-upstream ref))))
               (magit--propertize-face
                (cond ((> ahead  0) (concat "<" (number-to-string ahead)))
                      ((> behind 0) (concat (number-to-string behind) ">"))
@@ -803,11 +875,15 @@ line is inserted at all."
           (message "No cherries for %s" ref)
         (magit-make-margin-overlay)))))
 
-(defun magit-refs--maybe-format-margin (rev)
+(defun magit-refs--maybe-format-margin (rev &optional author date)
   (when (magit--right-margin-active)
-    (if-let ((line (magit-rev-format "%cN%x00%ct" rev)))
-        (apply #'magit-log-format-margin rev (split-string line "\0"))
-      (magit-make-margin-overlay))))
+    (cond
+      ((and author date)
+       (magit-log-format-margin rev author date))
+      ((when-let ((line (magit-rev-format "%cN%x00%ct" rev)))
+         (apply #'magit-log-format-margin rev (split-string line "\0"))
+         t))
+      ((magit-make-margin-overlay)))))
 
 ;;; _
 (provide 'magit-refs)

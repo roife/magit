@@ -115,12 +115,15 @@ buffer."
 (defun magit-wip-commit-buffer-file (&optional msg)
   "Commit visited file to a worktree work-in-progress ref."
   (interactive (list "save %s snapshot"))
-  (when (magit-wip--commitable-p)
-    (magit-wip-commit-worktree
-     (magit-wip-get-ref)
-     (list buffer-file-name)
-     (format (or msg "autosave %s after save")
-             (magit-file-relative-name buffer-file-name)))))
+  (let (ref rel)
+    (let ((magit--refresh-cache (or magit--refresh-cache (list (cons 0 0)))))
+      (when (setq ref (magit-wip--commitable-p))
+        (setq rel (magit-file-relative-name buffer-file-name))))
+    (when ref
+      (magit-wip-commit-worktree
+       ref
+       (list buffer-file-name)
+       (format (or msg "autosave %s after save") rel)))))
 
 (defun magit-run-after-apply-functions (files task)
   (run-hook-with-args 'magit-after-apply-functions
@@ -136,10 +139,18 @@ buffer."
 (put 'magit-wip-buffer-backed-up 'permanent-local t)
 
 (defun magit-wip-commit-initial-backup ()
-  (when (magit-wip--commitable-p)
-    (let ((magit-save-repository-buffers nil))
-      (magit-wip-commit-buffer-file "autosave %s before save"))
-    (setq magit-wip-buffer-backed-up t)))
+  (unless magit-wip-buffer-backed-up
+    (let (ref rel)
+      (let ((magit--refresh-cache (or magit--refresh-cache (list (cons 0 0)))))
+        (when (setq ref (magit-wip--commitable-p))
+          (setq rel (magit-file-relative-name buffer-file-name))))
+      (when ref
+        (let ((magit-save-repository-buffers nil))
+          (magit-wip-commit-worktree
+           ref
+           (list buffer-file-name)
+           (format "autosave %s before save" rel)))
+        (setq magit-wip-buffer-backed-up t)))))
 
 (defun magit-wip-post-commit (&rest _)
   (magit-wip-commit))
@@ -278,9 +289,10 @@ commit message."
 (defun magit-wip--commitable-p ()
   (and (not magit--wip-inhibit-autosave)
        buffer-file-name
-       (magit-inside-worktree-p t)
-       (magit-file-tracked-p buffer-file-name)
-       (magit-wip-get-ref)))
+       (let ((magit--refresh-cache (or magit--refresh-cache (list (cons 0 0)))))
+         (and (magit-inside-worktree-p t)
+              (magit-file-tracked-p buffer-file-name)
+              (magit-wip-get-ref)))))
 
 ;;; Log
 
