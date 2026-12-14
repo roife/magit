@@ -364,9 +364,14 @@ when using `magit-branch-and-checkout'."
   (interactive
     (let* ((current (magit-get-current-branch))
            (local   (magit-list-local-branch-names))
+           (local-ht (let ((ht (make-hash-table :test #'equal
+                                                :size (max 16 (1+ (length local))))))
+                       (puthash "HEAD" t ht)
+                       (dolist (b local) (puthash b t ht))
+                       ht))
            (remote  (seq-filter (##and (string-match "[^/]+/" %)
-                                       (not (member (substring % (match-end 0))
-                                                    (cons "HEAD" local))))
+                                       (not (gethash (substring % (match-end 0))
+                                                     local-ht)))
                                 (magit-list-remote-branch-names)))
            (choices (nconc (delete current local) remote))
            (atpoint (magit-branch-at-point))

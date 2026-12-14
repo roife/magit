@@ -1429,11 +1429,16 @@ See also `magit-untracked-files'."
   (magit-git-items "stash" "show" "-z" "--name-only" stash))
 
 (defun magit-removed-files ()
-  (seq-difference (delete-consecutive-dups
-                   (sort (magit-git-items "log" "-z" "--format="
-                                          "--name-only" "--diff-filter=D")
-                         #'string<))
-                  (magit-list-files)))
+  (let* ((tracked (magit-list-files))
+         (tracked-ht (let ((ht (make-hash-table :test #'equal
+                                                :size (max 16 (length tracked)))))
+                       (dolist (f tracked) (puthash f t ht))
+                       ht)))
+    (seq-remove (##gethash % tracked-ht)
+                (delete-consecutive-dups
+                 (sort (magit-git-items "log" "-z" "--format="
+                                        "--name-only" "--diff-filter=D")
+                       #'string<)))))
 
 (defun magit-skip-worktree-files (&rest args)
   (seq-keep (##and (= (aref % 0) ?S)

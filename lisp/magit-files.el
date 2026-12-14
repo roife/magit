@@ -758,10 +758,23 @@ Git, then fallback to using `delete-file'."
 
 (defvar magit-read-file-hist nil)
 
+(defun magit--parent-directories (files)
+  (let ((seen (make-hash-table :test #'equal))
+        dirs)
+    (dolist (file files)
+      (while (and file
+                  (setq file (file-name-parent-directory file))
+                  (not (equal file "./")))
+        (if (gethash file seen)
+            (setq file nil)
+          (puthash file t seen)
+          (push file dirs))))
+    dirs))
+
 (defun magit-read-file-from-rev (rev prompt &optional default include-dirs)
   (let ((files (magit-revision-files rev)))
     (when include-dirs
-      (setq files (sort (nconc files (magit-revision-directories rev))
+      (setq files (sort (nconc (magit--parent-directories files) files)
                         #'string<)))
     (magit-completing-read
      prompt files nil t nil 'magit-read-file-hist
@@ -773,15 +786,7 @@ Git, then fallback to using `delete-file'."
                             (magit-untracked-files))))
          (choices
           (if include-dirs
-              (let (dirs)
-                (dolist (file files)
-                  (while (and file
-                              (setq file (file-name-parent-directory file))
-                              (not (equal file "./")))
-                    (if (member file dirs)
-                        (setq file nil)
-                      (push file dirs))))
-                (sort (nconc dirs files) #'string<))
+              (sort (nconc (magit--parent-directories files) files) #'string<)
             files)))
     (magit-completing-read
      prompt choices nil t nil nil

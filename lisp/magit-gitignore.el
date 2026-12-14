@@ -144,11 +144,19 @@ Rules that are defined in that file affect all local repositories."
       (let ((beg (length (file-relative-name directory topdir))))
         (setq files (mapcar (##substring % beg) files))
         (setq dirs  (mapcar (##substring % beg) dirs))))
-    (dolist (file files)
-      (when-let ((ext (file-name-extension file)))
-        (cl-pushnew (concat "*." ext) globs :test #'equal)
-        (when-let ((dir (file-name-directory file)))
-          (cl-pushnew (concat dir "*." ext) dirglobs :test #'equal))))
+    (let ((globs-ht (make-hash-table :test #'equal))
+          (dirglobs-ht (make-hash-table :test #'equal)))
+      (dolist (file files)
+        (when-let ((ext (file-name-extension file)))
+          (let ((g (concat "*." ext)))
+            (unless (gethash g globs-ht)
+              (puthash g t globs-ht)
+              (push g globs)))
+          (when-let ((dir (file-name-directory file)))
+            (let ((dg (concat dir "*." ext)))
+              (unless (gethash dg dirglobs-ht)
+                (puthash dg t dirglobs-ht)
+                (push dg dirglobs)))))))
     (sort (nconc globs
                  (mapcar (##concat "/" %) (nconc files dirs dirglobs)))
           #'string<)))
@@ -159,11 +167,11 @@ Rules that are defined in that file affect all local repositories."
 (defun magit-skip-worktree (file)
   "Call \"git update-index --skip-worktree -- FILE\"."
   (interactive
-    (list (magit-read-file-choice "Skip worktree for"
-                                  (cl-set-difference
-                                   (magit-list-files)
-                                   (magit-skip-worktree-files)
-                                   :test #'equal))))
+    (list (magit-read-file-choice
+           "Skip worktree for"
+           (seq-keep (##and (/= (aref % 0) ?S)
+                            (substring % 2))
+                     (magit-list-files "-t")))))
   (magit-with-toplevel
     (magit-run-git "update-index" "--skip-worktree" "--" file)))
 
@@ -182,11 +190,11 @@ Rules that are defined in that file affect all local repositories."
 (defun magit-assume-unchanged (file)
   "Call \"git update-index --assume-unchanged -- FILE\"."
   (interactive
-    (list (magit-read-file-choice "Assume file to be unchanged"
-                                  (cl-set-difference
-                                   (magit-list-files)
-                                   (magit-assume-unchanged-files)
-                                   :test #'equal))))
+    (list (magit-read-file-choice
+           "Assume file to be unchanged"
+           (seq-keep (##and (not (memq (aref % 0) '(?h ?s ?m ?r ?c ?k)))
+                            (substring % 2))
+                     (magit-list-files "-v")))))
   (magit-with-toplevel
     (magit-run-git "update-index" "--assume-unchanged" "--" file)))
 

@@ -351,21 +351,27 @@ many \"branches\" of each wip ref are shown."
   "Ask to delete all wip-refs that no longer have a corresponding ref."
   (interactive)
   (cond-let
-    ([wiprefs (thread-last
-                (cl-set-difference (magit-list-refs "refs/wip/")
-                                   (magit-list-refs)
-                                   :test (##equal (substring %1 15) %2))
-                (delete "refs/wip/index/HEAD")
-                (delete "refs/wip/wtree/HEAD"))]
+    ([wiprefs (let* ((refs (magit-list-refs))
+                     (refs-ht (let ((ht (make-hash-table
+                                         :test #'equal
+                                         :size (max 16 (length refs)))))
+                                (dolist (r refs) (puthash r t ht))
+                                ht)))
+                (thread-last
+                  (seq-remove (##gethash (substring % 15) refs-ht)
+                              (magit-list-refs "refs/wip/"))
+                  (delete "refs/wip/index/HEAD")
+                  (delete "refs/wip/wtree/HEAD")))]
      (magit-confirm 'purge-dangling-wiprefs
        "Delete wip-ref %s without corresponding ref"
        "Delete %d wip-refs without corresponding ref"
        nil wiprefs)
      (message "Deleting wip-refs...")
-     (dolist (wipref wiprefs)
-       (magit-call-git "update-ref" "-d" wipref))
-     (message "Deleting wip-refs...done")
-     (magit-refresh))
+     (with-temp-buffer
+       (dolist (wipref wiprefs)
+         (insert "delete " wipref "\n"))
+       (magit-run-git-with-input "update-ref" "--stdin"))
+     (message "Deleting wip-refs...done"))
     ((message "All wip-refs have a corresponding ref"))))
 
 ;;; _

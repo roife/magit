@@ -96,8 +96,16 @@ defaulting to the tag at point.
            (rtags  (prog2 (message "Determining remote tags...")
                        (magit-remote-list-tags remote)
                      (message "Determining remote tags...done")))
-           (ltags  (cl-set-difference tags rtags :test #'equal))
-           (rtags  (cl-set-difference rtags tags :test #'equal)))
+           (tags-ht (let ((ht (make-hash-table :test #'equal
+                                               :size (max 16 (length tags)))))
+                      (dolist (tag tags) (puthash tag t ht))
+                      ht))
+           (rtags-ht (let ((ht (make-hash-table :test #'equal
+                                                :size (max 16 (length rtags)))))
+                       (dolist (tag rtags) (puthash tag t ht))
+                       ht))
+           (ltags  (seq-remove (##gethash % rtags-ht) tags))
+           (rtags  (seq-remove (##gethash % tags-ht) rtags)))
       (unless (or ltags rtags)
         (message "Same tags exist locally and remotely"))
       (unless (magit-confirm t
