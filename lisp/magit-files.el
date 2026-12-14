@@ -269,11 +269,12 @@ Age is tracked in seconds.  If nil, only use `magit--blob-cache-limit'.")
   (magit--blob-cache-start))
 
 (defun magit--blob-cache-remove (buffer)
-  (and$ (assq buffer magit--blob-cache)
-        (delq $ magit--blob-cache)))
+  (when-let ((elt (assq buffer magit--blob-cache)))
+    (setq magit--blob-cache (delq elt magit--blob-cache))))
 
 (defun magit--blob-cache-start ()
   (when (and magit--blob-cache-interval
+             magit--blob-cache
              (not magit--blob-cache-timer))
     (setq magit--blob-cache-timer
           (run-with-timer magit--blob-cache-interval nil
@@ -283,6 +284,8 @@ Age is tracked in seconds.  If nil, only use `magit--blob-cache-limit'.")
   (when magit--blob-cache-timer
     (cancel-timer magit--blob-cache-timer)
     (setq magit--blob-cache-timer nil))
+  (setq magit--blob-cache
+        (seq-filter (##buffer-live-p (car %)) magit--blob-cache))
   (pcase-let
       ((`(,active ,rest)
         (magit--separate
@@ -301,7 +304,7 @@ Age is tracked in seconds.  If nil, only use `magit--blob-cache-limit'.")
                             (t (kill-buffer buffer) nil)))
                         rest)))
     (when-let* ((_ magit--blob-cache-limit)
-                (ceiling (- magit--blob-cache-limit (length active)))
+                (ceiling (max 0 (- magit--blob-cache-limit (length active))))
                 (_ (length> rest ceiling)))
       (let ((sorted (compat-call sort rest
                                  :key (##float-time (cdr %))

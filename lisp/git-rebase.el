@@ -499,6 +499,7 @@ current line."
         (deactivate-mark nil)
         (bounds (git-rebase-region-bounds)))
     (mapc #'delete-overlay magit-section-highlight-overlays)
+    (setq magit-section-highlight-overlays nil)
     (when bounds
       (magit-section-highlight-range (car bounds) (cadr bounds)
                                      'magit-section-heading-selection))
@@ -509,6 +510,7 @@ current line."
 
 (defun git-rebase-unhighlight-region (rol)
   (mapc #'delete-overlay magit-section-highlight-overlays)
+  (setq magit-section-highlight-overlays nil)
   (funcall (default-value 'redisplay-unhighlight-region-function) rol))
 
 (defun git-rebase-kill-line ()

@@ -3429,34 +3429,36 @@ Refer to user option `magit-revision-insert-related-refs-display-alist'."
                                    align-to column)))))))
 
 (defun magit-insert-revision-gravatar-cb (image size rev marker align-to column)
-  (cond-let
-    ((eq image 'error))
-    ([buffer (marker-buffer marker)]
-     (with-current-buffer buffer
-       (save-excursion
-         (goto-char marker)
-         ;; The buffer might display another revision by now or
-         ;; it might have been refreshed, in which case another
-         ;; process might already have inserted the image.
-         (when (and (equal rev magit-buffer-revision)
-                    (not (eq (car-safe
-                              (car-safe
-                               (get-text-property (point) 'display)))
-                             'image)))
-           (setf (image-property image :ascent) 'center)
-           (setf (image-property image :relief) 1)
-           (setf (image-property image :scale)  1)
-           (setf (image-property image :height) size)
-           (let ((top (list image '(slice 0.0 0.0 1.0 0.5)))
-                 (bot (list image '(slice 0.0 0.5 1.0 1.0)))
-                 (align `((space :align-to ,align-to))))
-             (let ((inhibit-read-only t))
-               (insert (propertize " " 'display top))
-               (insert (propertize " " 'display align))
-               (forward-line)
-               (forward-char column)
-               (insert (propertize " " 'display bot))
-               (insert (propertize " " 'display align))))))))))
+  (unwind-protect
+      (cond-let
+        ((eq image 'error))
+        ([buffer (marker-buffer marker)]
+         (with-current-buffer buffer
+           (save-excursion
+             (goto-char marker)
+             ;; The buffer might display another revision by now or
+             ;; it might have been refreshed, in which case another
+             ;; process might already have inserted the image.
+             (when (and (equal rev magit-buffer-revision)
+                        (not (eq (car-safe
+                                  (car-safe
+                                   (get-text-property (point) 'display)))
+                                 'image)))
+               (setf (image-property image :ascent) 'center)
+               (setf (image-property image :relief) 1)
+               (setf (image-property image :scale)  1)
+               (setf (image-property image :height) size)
+               (let ((top (list image '(slice 0.0 0.0 1.0 0.5)))
+                     (bot (list image '(slice 0.0 0.5 1.0 1.0)))
+                     (align `((space :align-to ,align-to))))
+                 (let ((inhibit-read-only t))
+                   (insert (propertize " " 'display top))
+                   (insert (propertize " " 'display align))
+                   (forward-line)
+                   (forward-char column)
+                   (insert (propertize " " 'display bot))
+                   (insert (propertize " " 'display align)))))))))
+    (set-marker marker nil)))
 
 ;;; Merge-Preview Mode
 

@@ -293,31 +293,36 @@ In that case it behaves like \"git bisect start; git bisect run\"."
       (insert ?\n))))
 
 (defun magit-wash-bisect-log (_args)
-  (let (beg)
-    (while (progn (setq beg (point-marker))
-                  (re-search-forward
-                   "^\\(\\(?:git bisect\\|# status:\\) [^\n]+\n\\)" nil t))
-      (if (string-prefix-p "# status:" (match-str 1))
-          (magit-delete-match)
-        (magit-bind-match-strings (heading) nil
-          (magit-delete-match)
-          (save-restriction
-            (narrow-to-region beg (point))
-            (goto-char (point-min))
-            (magit-insert-section (bisect-item heading t)
-              (magit-insert-heading
-                (propertize heading 'font-lock-face
-                            'magit-section-secondary-heading))
-              (magit-wash-sequence
-               (apply-partially #'magit-log-wash-rev 'bisect-log
-                                (magit-abbrev-length)))
-              (insert ?\n))))))
-    (when (re-search-forward
-           "# first bad commit: \\[\\([a-z0-9]\\{40,\\}\\)\\] [^\n]+\n" nil t)
-      (magit-bind-match-strings (hash) nil
-        (magit-delete-match)
-        (magit-insert-section (bisect-item)
-          (insert hash " is the first bad commit\n"))))))
+  (let ((beg (make-marker))
+        (abbrev (magit-abbrev-length)))
+    (unwind-protect
+        (progn
+          (while (progn (set-marker beg (point))
+                        (re-search-forward
+                         "^\\(\\(?:git bisect\\|# status:\\) [^\n]+\n\\)"
+                         nil t))
+            (if (string-prefix-p "# status:" (match-str 1))
+                (magit-delete-match)
+              (magit-bind-match-strings (heading) nil
+                (magit-delete-match)
+                (save-restriction
+                  (narrow-to-region beg (point))
+                  (goto-char (point-min))
+                  (magit-insert-section (bisect-item heading t)
+                    (magit-insert-heading
+                      (propertize heading 'font-lock-face
+                                  'magit-section-secondary-heading))
+                    (magit-wash-sequence
+                     (apply-partially #'magit-log-wash-rev 'bisect-log abbrev))
+                    (insert ?\n))))))
+          (when (re-search-forward
+                 "# first bad commit: \\[\\([a-z0-9]\\{40,\\}\\)\\] [^\n]+\n"
+                 nil t)
+            (magit-bind-match-strings (hash) nil
+              (magit-delete-match)
+              (magit-insert-section (bisect-item)
+                (insert hash " is the first bad commit\n")))))
+      (set-marker beg nil))))
 
 ;;; _
 (provide 'magit-bisect)
