@@ -2427,6 +2427,7 @@ Staging and applying changes is documented in info node
 
 (defun magit-diff-refresh-buffer ()
   "Refresh the current `magit-diff-mode' buffer."
+  (setq magit-section-inhibit-markers 'delay)
   (magit-set-header-line-format
    (if (equal magit-buffer-diff-typearg "--no-index")
        (apply #'format "Differences between %s and %s" magit-buffer-diff-files)
@@ -3068,6 +3069,7 @@ Staging and applying changes is documented in info node
     (magit-buffer-diff-files-suspended nil)))
 
 (defun magit-revision-refresh-buffer ()
+  (setq magit-section-inhibit-markers 'delay)
   (setq magit-buffer-revision-oid (magit-commit-oid magit-buffer-revision))
   (magit-set-header-line-format
    (concat (magit-object-type magit-buffer-revision)

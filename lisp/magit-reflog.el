@@ -163,6 +163,8 @@ Type \\[magit-reset] to reset `HEAD' to the commit at point.
 
 (defun magit-reflog-refresh-buffer ()
   (magit-set-header-line-format (concat "Reflog for " magit-buffer-refname))
+  (setq magit-section-inhibit-markers t)
+  (setq magit-section-insert-in-reverse t)
   (magit-insert-section (reflogbuf)
     (magit-git-wash (apply-partially #'magit-log-wash-log 'reflog)
       "reflog" "show" "--format=%h%x00%aN%x00%gd%x00%gs" "--date=raw"

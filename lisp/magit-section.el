@@ -1451,6 +1451,21 @@ anything this time around.
          (magit-insert-section--finish ,obj))
        ,obj)))
 
+(defvar magit-section--keymap-cache (make-hash-table :test #'eq))
+(defvar magit-section--heading-keymap-cache (make-hash-table :test #'eq))
+
+(defun magit-section--resolve-keymap (type)
+  (let ((cached (gethash type magit-section--keymap-cache 'miss)))
+    (if (not (eq cached 'miss))
+        (if (and cached (boundp cached)) cached nil)
+      (let* ((sym (or (let ((s (intern-soft (format "magit-%s-section-map" type))))
+                        (and s (boundp s) s))
+                      (let ((s (intern-soft (format "forge-%s-section-map" type))))
+                        (and s (boundp s) s)))))
+        (when sym
+          (puthash type sym magit-section--keymap-cache))
+        sym))))
+
 (defun magit-insert-section--create (class value hide &rest args)
   (let (type)
     (if (class-p class)
@@ -1481,13 +1496,32 @@ anything this time around.
                    (eq (if (functionp set) (funcall set obj) set) 'hide))
                   (hide)))))
       (unless (oref obj keymap)
-        (let ((type (oref obj type)))
-          (oset obj keymap
-                (or (let ((sym (intern (format "magit-%s-section-map" type))))
-                      (and (boundp sym) sym))
-                    (let ((sym (intern (format "forge-%s-section-map" type))))
-                      (and (boundp sym) sym))))))
+        (oset obj keymap (magit-section--resolve-keymap (oref obj type))))
       obj)))
+
+(defun magit-section--shift-positions (section delta)
+  "Shift integer positions of SECTION's body/end and descendants by DELTA."
+  (when (/= delta 0)
+    (let ((content (oref section content))
+          (end (oref section end)))
+      (when (integerp content)
+        (oset section content (+ content delta)))
+      (when (integerp end)
+        (oset section end (+ end delta))))
+    (let ((stack (copy-sequence (oref section children))))
+      (while stack
+        (let* ((s (pop stack))
+               (start (oref s start))
+               (content (oref s content))
+               (end (oref s end)))
+          (when (integerp start)
+            (oset s start (+ start delta)))
+          (when (integerp content)
+            (oset s content (+ content delta)))
+          (when (integerp end)
+            (oset s end (+ end delta)))
+          (dolist (c (oref s children))
+            (push c stack)))))))
 
 (defun magit-insert-section--finish (obj)
   (run-hooks 'magit-insert-section-hook)
@@ -1495,14 +1529,20 @@ anything this time around.
       (oset obj end (point))
     (oset obj end (point-marker))
     (set-marker-insertion-type (oref obj start) t))
+  (when magit-section-insert-in-reverse
+    (oset obj children (nreverse (oref obj children))))
   (cond
     ((eq obj magit-root-section)
      (when (eq magit-section-inhibit-markers 'delay)
        (setq magit-section-inhibit-markers nil)
        (magit-map-sections
         (lambda (section)
-          (oset section start (copy-marker (oref section start) t))
-          (oset section end   (copy-marker (oref section end)   t))))))
+          (when (integerp (oref section start))
+            (oset section start (copy-marker (oref section start) t)))
+          (when (integerp (oref section content))
+            (oset section content (copy-marker (oref section content))))
+          (when (integerp (oref section end))
+            (oset section end (copy-marker (oref section end) t)))))))
     (t
      (magit-section--set-section-properties obj)
      (magit-section-maybe-add-heading-map obj)
@@ -1513,9 +1553,7 @@ anything this time around.
        (let ((parent (oref obj parent)))
          (oset parent children
                (nconc (oref parent children)
-                      (list obj)))))))
-  (when magit-section-insert-in-reverse
-    (oset obj children (nreverse (oref obj children)))))
+                      (list obj))))))))
 
 (defun magit-cancel-section (&optional if-empty)
   "Cancel inserting the section that is currently being inserted.
@@ -1643,20 +1681,26 @@ is explicitly expanded."
                 (magit-section-maybe-add-heading-map 1st-header)))))
       (remove-hook 'magit-insert-section-hook fn t))))
 
+(defsubst magit-section--pos (pos)
+  (if (markerp pos) (marker-position pos) pos))
+
 (defun magit-section--set-section-properties (section)
   (pcase-let* (((eieio start end children keymap) section)
                (props `( magit-section ,section
                          ,@(and$ (symbol-value keymap)
                                  (list 'keymap $)))))
     (if children
-        (save-excursion
-          (goto-char start)
-          (while (< (point) end)
-            (let ((next (or (next-single-property-change (point) 'magit-section)
-                            end)))
-              (unless (magit-section-at)
-                (add-text-properties (point) next props))
-              (goto-char next))))
+        (let ((pos (magit-section--pos start))
+              (limit (magit-section--pos end)))
+          (dolist (child children)
+            (let ((cbeg (magit-section--pos (oref child start)))
+                  (cend (magit-section--pos (oref child end))))
+              (when (> cbeg pos)
+                (add-text-properties pos (min cbeg limit) props))
+              (when (> cend pos)
+                (setq pos cend))))
+          (when (< pos limit)
+            (add-text-properties pos limit props)))
       (add-text-properties start end props))))
 
 (defun magit-section-maybe-add-heading-map (section)
@@ -1669,8 +1713,11 @@ is explicitly expanded."
        start
        (magit--eol-position start)
        'keymap (if map
-                   (make-composed-keymap
-                    (list map magit-section-heading-map))
+                   (or (gethash map magit-section--heading-keymap-cache)
+                       (puthash map
+                                (make-composed-keymap
+                                 (list map magit-section-heading-map))
+                                magit-section--heading-keymap-cache))
                  magit-section-heading-map)))))
 
 (defun magit-section-maybe-remove-heading-map (section)
@@ -1695,19 +1742,25 @@ evaluated its BODY.  Admittedly that's a bit of a hack."
                  (setq count (length (oref section children)))
                  (> count 0))))
       ((eq (char-before (- content 1)) ?:)
-       (save-excursion
-         (goto-char (- content 2))
-         (insert (magit--propertize-face (format " (%s)" count)
-                                         'magit-section-child-count))
-         (delete-char 1)))
+       (let ((str (magit--propertize-face (format " (%s)" count)
+                                          'magit-section-child-count)))
+         (save-excursion
+           (goto-char (- content 2))
+           (insert str)
+           (delete-char 1))
+         (when magit-section-inhibit-markers
+           (magit-section--shift-positions section (1- (length str))))))
       ((and (eq (char-before (- content 4)) ?\s)
             (eq (char-before (- content 3)) ?\()
             (eq (char-before (- content 2)) ?t )
             (eq (char-before (- content 1)) ?\)))
-       (save-excursion
-         (goto-char (- content 3))
-         (delete-char 1)
-         (insert (format "%s" count)))))))
+       (let ((str (format "%s" count)))
+         (save-excursion
+           (goto-char (- content 3))
+           (delete-char 1)
+           (insert str))
+         (when magit-section-inhibit-markers
+           (magit-section--shift-positions section (1- (length str)))))))))
 
 (defun magit-section--opportunistic-wash (section)
   (when-let ((washer (oref section washer)))
@@ -2016,8 +2069,9 @@ to nil." (bound-and-true-p long-line-threshold)) :warning)))))
            (or (magit-region-sections)
                (run-hook-with-args-until-success 'magit-region-highlight-hook
                                                  (magit-current-section)))
-           (not (= (line-number-at-pos start)
-                   (line-number-at-pos end)))
+           (save-excursion
+             (goto-char start)
+             (< (pos-eol) end))
            ;; (not (eq (car-safe last-command-event) 'mouse-movement))
            )
       (funcall (default-value 'redisplay-unhighlight-region-function) rol)
@@ -2037,6 +2091,7 @@ to nil." (bound-and-true-p long-line-threshold)) :warning)))))
   "Return the visibility cached for SECTION.
 When `magit-section-preserve-visibility' is nil, return nil."
   (and magit-section-preserve-visibility
+       magit-section-visibility-cache
        (cdr (assoc (magit-section-ident section)
                    magit-section-visibility-cache))))
 
@@ -2208,8 +2263,11 @@ excluding SECTION itself."
   (and-let* ((parent (oref section parent))
              (siblings (oref parent children)))
     (pcase direction
-      ('prev  (cdr (member section (reverse siblings))))
-      ('next  (cdr (member section siblings)))
+      ('prev  (let (res)
+                (while (and siblings (not (eq (car siblings) section)))
+                  (push (pop siblings) res))
+                (and siblings res)))
+      ('next  (cdr (memq section siblings)))
       (_      (remq section siblings)))))
 
 (defun magit-focused-sections ()

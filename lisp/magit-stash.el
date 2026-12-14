@@ -556,6 +556,8 @@ instead of \"Stashes:\"."
     (magit-buffer-refname "refs/stash")))
 
 (defun magit-stashes-refresh-buffer ()
+  (setq magit-section-inhibit-markers t)
+  (setq magit-section-insert-in-reverse t)
   (magit-insert-section (stashesbuf)
     (magit-insert-heading t
       (if (equal magit-buffer-refname "refs/stash")
