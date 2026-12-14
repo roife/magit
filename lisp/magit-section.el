@@ -1542,7 +1542,7 @@ anything this time around.
           (when (integerp (oref section content))
             (oset section content (copy-marker (oref section content))))
           (when (integerp (oref section end))
-            (oset section end (copy-marker (oref section end) t)))))))
+            (oset section end (copy-marker (oref section end) nil)))))))
     (t
      (magit-section--set-section-properties obj)
      (magit-section-maybe-add-heading-map obj)

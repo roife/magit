@@ -133,6 +133,22 @@
   :group 'magit-diff
   :type 'hook)
 
+(defcustom magit-status-lazy-file-diffs nil
+  "Whether to defer computing file diffs in `magit-status-mode' until expanded.
+
+When non-nil, `magit-insert-unstaged-changes' and
+`magit-insert-staged-changes' list modified files via \"git diff --raw\"
+and defer computing each file's patch and hunks until that file section
+is expanded (or already marked visible in the section visibility cache).
+
+This significantly speeds up `magit-status' refreshes in repositories
+with many or large modified files.  The trade-off is that collapsed file
+diffs are not present in the status buffer (e.g. for `isearch') until
+expanded."
+  :group 'magit-status
+  :group 'magit-diff
+  :type 'boolean)
+
 (defcustom magit-diff-expansion-threshold 60
   "After how many seconds not to expand anymore diffs.
 
@@ -1650,6 +1666,9 @@ the trade-offs."
                  (_ parent)))
        (diff (cl-find-if (##equal (oref % value) file)
                          (oref parent children)))
+       (_(progn (when (oref diff washer)
+                  (magit-section--opportunistic-wash diff))
+                t))
        (hunks (oref diff children)))
     (let (hunk pos found)
       (while (and (setq hunk (pop hunks))
@@ -3557,13 +3576,155 @@ It the SECTION has a different type, then do nothing."
 (magit-define-section-jumper magit-jump-to-unstaged
   "Unstaged changes" unstaged nil magit-insert-unstaged-changes)
 
+(defun magit-diff--use-lazy-file-diffs-p ()
+  (and magit-status-lazy-file-diffs
+       (derived-mode-p 'magit-status-mode)
+       (not (seq-some (lambda (arg)
+                        (or (member arg '("--stat" "-w" "-b"
+                                          "--ignore-space-at-eol"
+                                          "--ignore-space-change"
+                                          "--ignore-all-space"
+                                          "--ignore-blank-lines"
+                                          "--function-context" "-W"))
+                            (string-prefix-p "-S" arg)
+                            (string-prefix-p "-G" arg)
+                            (string-prefix-p "--color-moved" arg)))
+                      magit-buffer-diff-args))))
+
+(defun magit-diff--parse-raw-entries (cached)
+  (let ((magit-git-global-arguments
+         (remove "--literal-pathspecs" magit-git-global-arguments))
+        (ita-arg (unless (seq-some (##string-prefix-p "-C" %)
+                                   magit-buffer-diff-args)
+                   "--ita-visible-in-index"))
+        entries)
+    (with-temp-buffer
+      (magit-git-insert
+       "diff" (and cached "--cached") "--raw" "-z" ita-arg
+       magit-buffer-diff-args "--" magit-buffer-diff-files)
+      (goto-char (point-min))
+      (while (re-search-forward ":+\\([^\0]+\\)\0\\([^\0]+\\)\0" nil t)
+        (let* ((raw-meta (match-str 1))
+               (path1 (match-str 2))
+               (meta (split-string raw-meta " "))
+               (status (car (last meta)))
+               (path2 nil)
+               (submodule (member "160000" meta)))
+          (when (and (> (length status) 0)
+                     (memq (aref status 0) '(?R ?C))
+                     (looking-at "\\([^\0]+\\)\0"))
+            (setq path2 (match-str 1))
+            (goto-char (match-end 0)))
+          (push (list status submodule path1 path2) entries))))
+    (nreverse entries)))
+
+(defun magit-diff--wash-lazy-file (section cached file orig)
+  (let ((magit-git-global-arguments
+         (remove "--literal-pathspecs" magit-git-global-arguments))
+        (magit-section-insert-in-reverse nil)
+        (ita-arg (unless (seq-some (##string-prefix-p "-C" %)
+                                   magit-buffer-diff-args)
+                   "--ita-visible-in-index"))
+        (beg (point))
+        (binary nil))
+    (magit-git-insert
+     "diff" (and cached "--cached") ita-arg
+     magit-buffer-diff-args "--no-prefix" "--"
+     (if orig (list orig file) (list file)))
+    (let ((end (point)))
+      (when (> end beg)
+        (save-restriction
+          (narrow-to-region beg end)
+          (goto-char beg)
+          (when (looking-at "^diff --\\(?:git\\|cc\\|combined\\) ")
+            (let ((header (list (buffer-substring-no-properties
+                                 (pos-bol) (1+ (pos-eol)))))
+                  (modes nil)
+                  (rename nil))
+              (forward-line)
+              (while (not (or (eobp)
+                              (looking-at magit-diff-headline-re)
+                              (looking-at magit-log-heading-re)))
+                (cond
+                  ((looking-at "old mode \\(?:[^\n]+\\)\nnew mode \\(?:[^\n]+\\)\n")
+                   (setq modes (match-str 0)))
+                  ((looking-at "rename from \\(.+\\)\nrename to \\(.+\\)\n")
+                   (setq rename (match-str 0)))
+                  ((looking-at "Binary files .+ and .+ differ\n")
+                   (setq binary t))
+                  ((looking-at "Binary files differ\n")
+                   (setq binary t))
+                  ((looking-at "[^\n]*\n")))
+                (unless (or (string-prefix-p "old mode" (match-str 0))
+                            (string-prefix-p "rename"   (match-str 0)))
+                  (push (match-str 0) header))
+                (goto-char (match-end 0)))
+              (delete-region beg (point))
+              (oset section header (string-join (nreverse header)))
+              (oset section binary binary)
+              (when modes
+                (magit-insert-section (hunk '(chmod))
+                  (magit-insert-heading (magit--propertize-face modes 'default))))
+              (when rename
+                (magit-insert-section (hunk '(rename))
+                  (magit-insert-heading (magit--propertize-face rename 'default))))
+              (magit-wash-sequence #'magit-diff-wash-hunk))))))
+    (when binary
+      (save-excursion
+        (let ((eol (1- (oref section content))))
+          (goto-char eol)
+          (unless (save-excursion
+                    (goto-char (pos-bol))
+                    (search-forward " (binary)" eol t))
+            (insert (propertize " (binary)"
+                                'font-lock-face 'magit-diff-file-heading))))))))
+
+(defun magit-diff--insert-lazy-files (cached)
+  (let ((entries (magit-diff--parse-raw-entries cached)))
+    (if (not entries)
+        (magit-cancel-section)
+      (pcase-dolist (`(,status ,submodule ,path1 ,path2) entries)
+        (let ((code (and (> (length status) 0) (aref status 0))))
+          (if (or submodule (memq code '(?U ?T nil)) (string-search "U" status))
+              (let ((ebeg (point)))
+                (magit--insert-diff nil
+                  "diff" (and cached "--cached")
+                  magit-buffer-diff-args "--no-prefix"
+                  "--" path1)
+                (when (and (> (point) (+ ebeg 1))
+                           (eq (char-before) ?\n)
+                           (eq (char-before (1- (point))) ?\n))
+                  (delete-char -1)))
+            (let* ((file (or path2 path1))
+                   (orig (and path2 (not (equal path1 path2)) path1))
+                   (status-str (pcase code
+                                 (?M "modified")
+                                 (?A "new file")
+                                 (?D "deleted")
+                                 (?R "renamed")
+                                 (?C "copied")
+                                 (_  "modified"))))
+              (magit-insert-section
+                  ( file file t
+                    :source orig)
+                (magit-insert-heading
+                  (magit-format-file 'diff file 'magit-diff-file-heading
+                                     status-str orig)
+                  "\n")
+                (let ((sec magit-insert-section--current))
+                  (magit-insert-section-body
+                    (magit-diff--wash-lazy-file sec cached file orig))))))))
+      (insert ?\n))))
+
 (defun magit-insert-unstaged-changes ()
   "Insert section showing unstaged changes."
   (magit-insert-section (unstaged)
     (magit-insert-heading t "Unstaged changes")
-    (magit--insert-diff nil
-      "diff" magit-buffer-diff-args "--no-prefix"
-      "--" magit-buffer-diff-files)))
+    (if (magit-diff--use-lazy-file-diffs-p)
+        (magit-diff--insert-lazy-files nil)
+      (magit--insert-diff nil
+        "diff" magit-buffer-diff-args "--no-prefix"
+        "--" magit-buffer-diff-files))))
 
 (defvar-keymap magit-staged-section-map
   :doc "Keymap for the `staged' section."
@@ -3585,9 +3746,11 @@ It the SECTION has a different type, then do nothing."
   (unless (magit-bare-repo-p)
     (magit-insert-section (staged)
       (magit-insert-heading t "Staged changes")
-      (magit--insert-diff nil
-        "diff" "--cached" magit-buffer-diff-args "--no-prefix"
-        "--" magit-buffer-diff-files))))
+      (if (magit-diff--use-lazy-file-diffs-p)
+          (magit-diff--insert-lazy-files t)
+        (magit--insert-diff nil
+          "diff" "--cached" magit-buffer-diff-args "--no-prefix"
+          "--" magit-buffer-diff-files)))))
 
 ;;; Diff Information
 

@@ -252,16 +252,25 @@ adjusted as \"@@ -10,6 +10,7 @@\" and \"@@ -18,6 +19,7 @@\"."
           ((guard noerror) nil)
           (_ (user-error "Cannot apply this, it's not a change"))))))
 
+(defun magit-apply--ensure-washed (sections)
+  (dolist (section sections)
+    (when (oref section washer)
+      (magit-section--opportunistic-wash section)
+      (when (oref section hidden)
+        (magit-section-hide section))))
+  sections)
+
 (defun magit-apply--get-diffs (sections)
-  (magit-section-case
-    ([file diffstat]
-     (mapcar (lambda (section)
-               (or (magit-get-section
-                    (append `((file . ,(oref section value)))
-                            (magit-section-ident magit-root-section)))
-                   (error "Cannot get required diff headers")))
-             sections))
-    (t sections)))
+  (magit-apply--ensure-washed
+   (magit-section-case
+     ([file diffstat]
+      (mapcar (lambda (section)
+                (or (magit-get-section
+                     (append `((file . ,(oref section value)))
+                             (magit-section-ident magit-root-section)))
+                    (error "Cannot get required diff headers")))
+              sections))
+     (t sections))))
 
 (defun magit-apply--ignore-whitespace-p (selection type scope)
   "Return t if it is necessary and possible to ignore whitespace.
@@ -685,6 +694,7 @@ of a side, then keep that side without prompting."
       (when new-files
         (magit-call-git "add"   "--" new-files)
         (magit-call-git "reset" "--" new-files))
+      (magit-apply--ensure-washed sections)
       (pcase-let* ((`(,bin-sections ,sections)
                     (magit--separate (##oref % binary) sections))
                    (binaries (mapcar (##oref % value) bin-sections)))
@@ -738,6 +748,7 @@ so causes the change to be applied to the index as well."
   (magit-reverse-files (list section) args))
 
 (defun magit-reverse-files (sections args)
+  (magit-apply--ensure-washed sections)
   (pcase-let ((`(,binaries ,sections)
                (magit--separate (##oref % binary) sections)))
     (magit-confirm-files 'reverse (mapcar (##oref % value) sections))
