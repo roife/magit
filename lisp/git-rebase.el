@@ -286,6 +286,7 @@ region is active, act on all lines touched by the region."
   (git-rebase-set-action "fixup -C"))
 
 (defvar-local git-rebase-comment-re nil)
+(defvar-local git-rebase--line-regexps-cache nil)
 
 (defvar git-rebase-short-options
   '((?b . "break")
@@ -353,6 +354,21 @@ region is active, act on all lines touched by the region."
                       "\\(?3:[^ \n]+\\)"
                       "\\(?: \\(?4:# \\)?\\(?5:.*\\)\\)?"))))
 
+(defun git-rebase--compiled-line-regexps (batch)
+  (let* ((cs (or comment-start "#"))
+         (cache git-rebase--line-regexps-cache))
+    (unless (and cache (equal (car cache) cs))
+      (let* ((re-start (format "^\\(?99:%s\\)? *" (regexp-quote cs)))
+             (full (mapcar (pcase-lambda (`(,type . ,re))
+                             (cons type (concat re-start re)))
+                           git-rebase-line-regexps))
+             (bare (mapcar (pcase-lambda (`(,type . ,re))
+                             (cons type (concat "^" re)))
+                           git-rebase-line-regexps)))
+        (setq cache (list cs full bare)
+              git-rebase--line-regexps-cache cache)))
+    (if batch (nth 2 cache) (nth 1 cache))))
+
 ;;;###autoload
 (defun git-rebase-current-line (&optional batch)
   "Parse current line into a `git-rebase-action' instance.
@@ -363,17 +379,15 @@ BATCH also ignores commented lines."
   (save-excursion
     (goto-char (pos-bol))
     (cond-let*
-      ([re-start (if batch
-                     "^"
-                   (format "^\\(?99:%s\\)? *" (regexp-quote comment-start)))]
-       [type (seq-some (pcase-lambda (`(,type . ,re))
-                         (let ((case-fold-search nil))
-                           (and (looking-at (concat re-start re)) type)))
-                       git-rebase-line-regexps)]
+      ([type (let ((case-fold-search nil))
+               (seq-some (pcase-lambda (`(,type . ,re))
+                           (and (looking-at re) type))
+                         (git-rebase--compiled-line-regexps batch)))]
        (git-rebase-action
         :action-type    type
         :action         (and-let ((action (match-str 1)))
-                          (or (cdr (assoc action git-rebase-short-options))
+                          (or (and (= (length action) 1)
+                                   (cdr (assoc action git-rebase-short-options)))
                               action))
         :action-options (match-str 2)
         :target         (match-str 3)
@@ -392,41 +406,50 @@ of its action type."
   (pcase (git-rebase-region-bounds t)
     (`(,beg ,end)
      (let ((end-marker (copy-marker end))
-           (pt-below-p (and mark-active (< (mark) (point)))))
+           (pt-below-p (and mark-active (< (mark) (point))))
+           (use-hash (and action (magit-git-version>= "2.50.0"))))
        (set-marker-insertion-type end-marker t)
-       (goto-char beg)
-       (while (< (point) end-marker)
-         (with-slots (action-type target trailer comment-p)
-             (git-rebase-current-line)
-           (cond
-             ((and action (eq action-type 'commit))
-              (let ((inhibit-read-only t))
-                (magit-delete-line)
-                (insert (concat action " " target " "))
-                (when (magit-git-version>= "2.50.0")
-                  (insert "# "))
-                (insert (concat trailer "\n"))))
-             ((and (not action) action-type)
-              (let ((inhibit-read-only t))
-                (if comment-p
-                    (delete-region beg (+ beg 2))
-                  (insert comment-start " ")))
-              (forward-line))
-             ;; In the case of --rebase-merges, commit lines may have
-             ;; other lines with other action types, empty lines, and
-             ;; "Branch" comments interspersed.  Move along.
-             ((forward-line)))))
-       (goto-char (cond (git-rebase-auto-advance end-marker)
-                        (pt-below-p (1- end-marker))
-                        (beg)))
-       (goto-char (pos-bol))))
+       (unwind-protect
+           (progn
+             (goto-char beg)
+             (combine-after-change-calls
+               (while (< (point) end-marker)
+                 (with-slots (action-type target trailer comment-p)
+                     (git-rebase-current-line)
+                   (cond
+                     ((and action (eq action-type 'commit))
+                      (let ((inhibit-read-only t))
+                        (magit-delete-line)
+                        (insert action " " target " ")
+                        (when use-hash
+                          (insert "# "))
+                        (insert trailer "\n")))
+                     ((and (not action) action-type)
+                      (let ((inhibit-read-only t))
+                        (if comment-p
+                            (delete-region beg (+ beg 2))
+                          (insert comment-start " ")))
+                      (forward-line))
+                     ;; In the case of --rebase-merges, commit lines may have
+                     ;; other lines with other action types, empty lines, and
+                     ;; "Branch" comments interspersed.  Move along.
+                     ((forward-line))))))
+             (goto-char (cond (git-rebase-auto-advance end-marker)
+                              (pt-below-p (1- end-marker))
+                              (beg)))
+             (goto-char (pos-bol)))
+         (set-marker end-marker nil))))
     (_ (ding))))
 
 (defun git-rebase-line-p (&optional pos)
   (save-excursion
     (when pos (goto-char pos))
-    (and (oref (git-rebase-current-line) action-type)
-         t)))
+    (goto-char (pos-bol))
+    (let ((case-fold-search nil))
+      (and (seq-some (pcase-lambda (`(,_ . ,re))
+                       (looking-at-p re))
+                     (git-rebase--compiled-line-regexps nil))
+           t))))
 
 (defun git-rebase-region-bounds (&optional fallback)
   "Return region bounds if both ends touch rebase lines.
@@ -461,15 +484,18 @@ current line."
        (1-
         (if git-rebase-show-instructions
             (save-excursion
-              (goto-char (point-min))
-              (while (or (git-rebase-line-p)
-                         ;; The output for --rebase-merges has empty
-                         ;; lines and "Branch" comments interspersed.
-                         (looking-at-p "^$")
-                         (looking-at-p (concat git-rebase-comment-re
-                                               " Branch")))
-                (forward-line))
-              (pos-bol))
+              (let ((branch-re (concat git-rebase-comment-re " Branch"))
+                    (line-res (git-rebase--compiled-line-regexps nil))
+                    (case-fold-search nil))
+                (goto-char (point-min))
+                (while (and (not (eobp))
+                            (or (eq (char-after) ?\n)
+                                (looking-at-p branch-re)
+                                (seq-some (pcase-lambda (`(,_ . ,re))
+                                            (looking-at-p re))
+                                          line-res)))
+                  (forward-line))
+                (pos-bol)))
           (point-max))))
       (if (or (and (< n 0) (= beg (point-min)))
               (and (> n 0) (= end (point-max)))
@@ -839,9 +865,9 @@ running \"man git-rebase\" at the command line) for details."
     (,(concat git-rebase-comment-re " *"
               (cdr (assq 'commit git-rebase-line-regexps)))
      (0 'git-rebase-killed-action t))
-    (git-rebase-match-comment-line
+    (,(concat git-rebase-comment-re ".*")
      (0 'font-lock-comment-face))
-    ("\\[[^[]*\\]"
+    ("\\[[^][\n]*\\]"
      (0 'magit-keyword t))
     ("\\(?:fixup!\\|squash!\\|amend!\\)"
      (0 'magit-keyword-squash t))
@@ -858,11 +884,12 @@ with the key bindings used in Magit.  By default, these are the same,
 except for the \"pick\" command."
   (let ((inhibit-read-only t))
     (save-excursion
-      (goto-char (point-min))
       (when (and git-rebase-show-instructions
-                 (re-search-forward
-                  (concat git-rebase-comment-re "\\s-+p, pick")
-                  nil t))
+                 (progn
+                   (goto-char (point-max))
+                   (re-search-backward
+                    (concat git-rebase-comment-re "\\s-+p, pick")
+                    nil t)))
         (goto-char (pos-bol))
         (git-rebase--insert-descriptions git-rebase-command-descriptions)
         (let ((cmd nil)

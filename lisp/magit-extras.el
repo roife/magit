@@ -252,8 +252,9 @@ is a matter of preference."
             "use `forward-line' with negative argument instead."))
   (interactive "p\np")
   (unless arg (setq arg 1))
-  (let ((stay (or (magit-diff-inside-hunk-body-p)
-                  (magit-section-position-in-heading-p))))
+  (let ((stay (and (or (/= arg 1) (magit--turn-on-shift-select-mode-p))
+                   (or (magit-diff-inside-hunk-body-p)
+                       (magit-section-position-in-heading-p)))))
     (if (and stay (= arg 1) (magit--turn-on-shift-select-mode-p))
         (push-mark nil nil t)
       (with-no-warnings
@@ -274,8 +275,9 @@ prefer is a matter of preference."
   (declare (interactive-only forward-line))
   (interactive "p\np")
   (unless arg (setq arg 1))
-  (let ((stay (or (magit-diff-inside-hunk-body-p)
-                  (magit-section-position-in-heading-p))))
+  (let ((stay (and (or (/= arg 1) (magit--turn-on-shift-select-mode-p))
+                   (or (magit-diff-inside-hunk-body-p)
+                       (magit-section-position-in-heading-p)))))
     (if (and stay (= arg 1) (magit--turn-on-shift-select-mode-p))
         (push-mark nil nil t)
       (with-no-warnings
@@ -316,23 +318,25 @@ in HEAD as well as staged changes in the diff to check."
   (require 'diff-mode) ; `diff-add-log-current-defuns'.
   (require 'vc-git)    ; `vc-git-diff'.
   (require 'add-log)   ; `change-log-insert-entries'.
-  (setq default-directory (magit-toplevel))
-  (let ((rev1 (if amending "HEAD^1" "HEAD"))
-        (rev2 nil))
-    ;; Magit may have updated the files without notifying vc, but
-    ;; `diff-add-log-current-defuns' relies on vc being up-to-date.
-    (mapc #'vc-file-clearprops (magit-staged-files))
-    (change-log-insert-entries
-     (with-temp-buffer
-       (vc-git-command (current-buffer) 1 nil
-                       "diff-index" "--exit-code" "--patch"
-                       (and (magit-anything-staged-p) "--cached")
-                       rev1 "--")
-       ;; `diff-find-source-location' consults these vars.
-       (defvar diff-vc-revisions)
-       (setq-local diff-vc-revisions (list rev1 rev2))
-       (setq-local diff-vc-backend 'Git)
-       (diff-add-log-current-defuns)))))
+  (let ((magit--refresh-cache (or magit--refresh-cache (list (cons 0 0)))))
+    (setq default-directory (magit-toplevel))
+    (let ((rev1 (if amending "HEAD^1" "HEAD"))
+          (rev2 nil)
+          (staged (magit-staged-files)))
+      ;; Magit may have updated the files without notifying vc, but
+      ;; `diff-add-log-current-defuns' relies on vc being up-to-date.
+      (mapc #'vc-file-clearprops staged)
+      (change-log-insert-entries
+       (with-temp-buffer
+         (vc-git-command (current-buffer) 1 nil
+                         "diff-index" "--exit-code" "--patch"
+                         (and (or staged (magit-anything-staged-p)) "--cached")
+                         rev1 "--")
+         ;; `diff-find-source-location' consults these vars.
+         (defvar diff-vc-revisions)
+         (setq-local diff-vc-revisions (list rev1 rev2))
+         (setq-local diff-vc-backend 'Git)
+         (diff-add-log-current-defuns))))))
 
 ;;;###autoload
 (defun magit-add-change-log-entry (&optional whoami file-name other-window)
@@ -745,10 +749,10 @@ abbreviated revision to the `kill-ring' and the
                      (match-str 1 magit-buffer-diff-range)
                    magit-buffer-diff-range))
                 (magit-status-mode "HEAD")))]
-     [_(magit-commit-p rev)]
-     (setq rev (magit-rev-parse
-                (and magit-copy-revision-abbreviated "--short")
-                rev))
+     [rev (magit-rev-parse
+           "--verify"
+           (and magit-copy-revision-abbreviated "--short")
+           (concat rev "^{commit}"))]
      (push (list rev default-directory) magit-revision-stack)
      (kill-new (message "%s" rev)))))
 
@@ -785,20 +789,30 @@ The buffer is displayed using `magit-display-buffer', which see."
 
 (defun magit--read-repository-buffer (prompt)
   (if-let ((topdir (magit-rev-parse-safe "--show-toplevel")))
-      (read-buffer
-       prompt (magit-get-mode-buffer 'magit-status-mode) t
-       (pcase-lambda (`(,_ . ,buf))
-         (and buf
-              (with-current-buffer buf
-                (and (or (derived-mode-p 'magit-mode
-                                         'magit-repolist-mode
-                                         'magit-submodule-list-mode
-                                         'git-rebase-mode)
-                         (and buffer-file-name
-                              (string-match-p git-commit-filename-regexp
-                                              buffer-file-name)))
-                     (equal (magit-rev-parse-safe "--show-toplevel")
-                            topdir))))))
+      (let* ((remote (file-remote-p default-directory))
+             (dir-cache (make-hash-table :test #'equal))
+             (allowed (make-hash-table :test #'eq)))
+        (puthash default-directory topdir dir-cache)
+        (dolist (buf (buffer-list))
+          (with-current-buffer buf
+            (when (and (or (derived-mode-p 'magit-mode
+                                           'magit-repolist-mode
+                                           'magit-submodule-list-mode
+                                           'git-rebase-mode)
+                           (and buffer-file-name
+                                (string-match-p git-commit-filename-regexp
+                                                buffer-file-name)))
+                       (equal (file-remote-p default-directory) remote))
+              (let ((buf-top (gethash default-directory dir-cache :missing)))
+                (when (eq buf-top :missing)
+                  (setq buf-top (magit-rev-parse-safe "--show-toplevel"))
+                  (puthash default-directory buf-top dir-cache))
+                (when (equal buf-top topdir)
+                  (puthash buf t allowed))))))
+        (read-buffer
+         prompt (magit-get-mode-buffer 'magit-status-mode) t
+         (pcase-lambda (`(,_ . ,buf))
+           (and buf (gethash buf allowed)))))
     (user-error "Not inside a Git repository")))
 
 ;;; Miscellaneous
@@ -809,11 +823,14 @@ The buffer is displayed using `magit-display-buffer', which see."
 Depending on the context, this will abort a merge, a rebase, a
 patch application, a cherry-pick, a revert, or a bisect."
   (interactive)
-  (cond ((magit-merge-in-progress-p)     (magit-merge-abort))
-        ((magit-rebase-in-progress-p)    (magit-rebase-abort))
-        ((magit-am-in-progress-p)        (magit-am-abort))
-        ((magit-sequencer-in-progress-p) (magit-sequencer-abort))
-        ((magit-bisect-in-progress-p)    (magit-bisect-reset))))
+  (when-let ((fn (let ((magit--refresh-cache
+                        (or magit--refresh-cache (list (cons 0 0)))))
+                   (cond ((magit-merge-in-progress-p)     #'magit-merge-abort)
+                         ((magit-rebase-in-progress-p)    #'magit-rebase-abort)
+                         ((magit-am-in-progress-p)        #'magit-am-abort)
+                         ((magit-sequencer-in-progress-p) #'magit-sequencer-abort)
+                         ((magit-bisect-in-progress-p)    #'magit-bisect-reset)))))
+    (funcall fn)))
 
 ;;;###autoload
 (defun magit-back-to-indentation ()

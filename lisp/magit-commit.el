@@ -770,12 +770,18 @@ an alternative implementation."
 ;;; Message Utilities
 
 (defun magit-commit-message-buffer ()
-  (let* ((find-file-visit-truename t) ; git uses truename of COMMIT_EDITMSG
-         (topdir (magit-toplevel)))
-    (seq-find (##equal topdir (with-current-buffer %
-                                (and git-commit-mode (magit-toplevel))))
-              (append (buffer-list (selected-frame))
-                      (buffer-list)))))
+  (let ((cands (seq-filter (##buffer-local-value 'git-commit-mode %)
+                           (buffer-list (selected-frame)))))
+    (dolist (buf (buffer-list))
+      (when (and (buffer-local-value 'git-commit-mode buf)
+                 (not (memq buf cands)))
+        (setq cands (nconc cands (list buf)))))
+    (when cands
+      (let* ((find-file-visit-truename t) ; git uses truename of COMMIT_EDITMSG
+             (topdir (magit-toplevel)))
+        (seq-find (##with-current-buffer %
+                      (equal topdir (magit-toplevel)))
+                  cands)))))
 
 (defvar magit-commit-add-log-insert-function #'magit-commit-add-log-insert
   "Used by `magit-commit-add-log' to insert a single entry.")
@@ -789,17 +795,43 @@ actually insert the entry."
   (pcase-let* ((hunk (and (magit-section-match 'hunk)
                           (magit-current-section)))
                (log  (magit-commit-message-buffer))
-               (`(,buf ,pos) (magit-diff-visit-file--noselect)))
-    (unless log
+               (`(,buf ,pos) (magit-diff-visit-file--noselect))
+               (insert-fn magit-commit-add-log-insert-function))
+    (if log
+        (magit--with-temp-position buf pos
+          (funcall insert-fn log
+                   (magit-file-relative-name)
+                   (and hunk (add-log-current-defun))))
       (unless (magit-commit-assert nil)
         (user-error "Abort"))
-      (magit-commit-create)
-      (while (not (setq log (magit-commit-message-buffer)))
-        (sit-for 0.01)))
-    (magit--with-temp-position buf pos
-      (funcall magit-commit-add-log-insert-function log
-               (magit-file-relative-name)
-               (and hunk (add-log-current-defun))))))
+      (let* ((find-file-visit-truename t)
+             (topdir (magit-toplevel))
+             (file nil)
+             (defun nil))
+        (magit--with-temp-position buf pos
+          (setq file  (magit-file-relative-name)
+                defun (and hunk (add-log-current-defun))))
+        (magit-commit-create)
+        (if-let ((log (magit-commit-message-buffer)))
+            (funcall insert-fn log file defun)
+          (letrec ((hook
+                    (lambda ()
+                      (when (equal topdir
+                                   (let ((find-file-visit-truename t))
+                                     (magit-toplevel)))
+                        (remove-hook 'git-commit-setup-hook hook)
+                        (funcall insert-fn (current-buffer) file defun)))))
+            (add-hook 'git-commit-setup-hook hook 90)
+            (when (process-live-p magit-this-process)
+              (let* ((proc magit-this-process)
+                     (orig (process-sentinel proc)))
+                (set-process-sentinel
+                 proc
+                 (lambda (process event)
+                   (when (memq (process-status process) '(exit signal))
+                     (remove-hook 'git-commit-setup-hook hook))
+                   (when orig
+                     (funcall orig process event))))))))))))
 
 (defun magit-commit-add-log-insert (buffer file defun)
   (with-current-buffer buffer
