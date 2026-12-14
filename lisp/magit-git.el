@@ -2728,14 +2728,31 @@ If `first-parent' is set, traverse only first parents."
   (and$ (magit-git-string "rev-list" "-1" "--parents" rev)
         (cdr (split-string $))))
 
+(defvar magit--patch-id-cache (make-hash-table :test #'equal))
+
 (defun magit-patch-id (rev)
-  (with-connection-local-variables
-    (magit--with-temp-process-buffer
-      (magit-process-file
-       shell-file-name nil '(t nil) nil shell-command-switch
-       (let ((exec (shell-quote-argument (magit-git-executable))))
-         (format "%s diff-tree -u %s | %s patch-id" exec rev exec)))
-      (car (split-string (buffer-string))))))
+  (let* ((oidp (and (stringp rev)
+                    (string-match-p
+                     "\\`[0-9a-f]\\{40\\}\\(?:[0-9a-f]\\{24\\}\\)?\\'" rev)))
+         (cached (and oidp (gethash rev magit--patch-id-cache 'miss))))
+    (if (and oidp (not (eq cached 'miss)))
+        cached
+      (let ((id (magit--with-refresh-cache
+                    (list default-directory 'magit-patch-id rev)
+                  (with-connection-local-variables
+                    (magit--with-temp-process-buffer
+                      (magit-process-file
+                       shell-file-name nil '(t nil) nil shell-command-switch
+                       (let ((exec (shell-quote-argument
+                                    (magit-git-executable))))
+                         (format "%s diff-tree -u %s | %s patch-id"
+                                 exec rev exec)))
+                      (car (split-string (buffer-string))))))))
+        (when oidp
+          (when (> (hash-table-count magit--patch-id-cache) 2048)
+            (clrhash magit--patch-id-cache))
+          (puthash rev id magit--patch-id-cache))
+        id))))
 
 (defun magit-rev-format (format &optional rev args)
   ;; Prefer "git log --no-walk" to "git show --no-patch" because it

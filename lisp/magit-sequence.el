@@ -324,7 +324,12 @@ the process manually."
                       (("GIT_SEQUENCE_EDITOR"
                         (format "%s -i -ne '/^pick (%s)/ or print'"
                                 magit-perl-executable
-                                (mapconcat #'magit-rev-abbrev commits "|"))))
+                                (if (cdr commits)
+                                    (string-join
+                                     (magit-git-lines "rev-parse" "--short"
+                                                      commits)
+                                     "|")
+                                  (mapconcat #'magit-rev-abbrev commits "|")))))
                     (magit-run-git-sequencer "rebase" "-i" keep))
                   (when checkout-dst
                     (set-process-sentinel
@@ -345,7 +350,17 @@ the process manually."
                       (list commits))))
     (magit-run-git-sequencer
      (if revert "revert" "cherry-pick")
-     (let ((merges (seq-filter #'magit-merge-commit-p commits)))
+     (let ((merges (if (cdr commits)
+                       (let ((lines (magit-git-lines
+                                     "log" "--no-walk=unsorted"
+                                     "--format=%P" commits "--"))
+                             res)
+                         (cl-mapc (lambda (c parents)
+                                    (when (string-search " " parents)
+                                      (push c res)))
+                                  commits lines)
+                         (nreverse res))
+                     (seq-filter #'magit-merge-commit-p commits))))
        (cond
          ((not merges)
           (seq-remove (##string-prefix-p "--mainline=" %) args))
@@ -728,8 +743,9 @@ START has to be selected from a list of recent commits."
           (concat m1 "%d public branches" m2)
           nil branches))
       (push (magit-toplevel) magit--rebase-public-edit-confirmed)))
-  (if (and (magit-git-lines "rev-list" "--merges" (concat since "..HEAD"))
-           (not rebase-merges))
+  (if (and (not rebase-merges)
+           (magit-git-string "rev-list" "-1" "--merges"
+                             (concat since "..HEAD")))
       (magit-read-char-case "Proceed despite merge in rebase range?  " nil
         (?c "[c]ontinue" since)
         (?s "[s]elect other" nil)
@@ -931,24 +947,42 @@ If no such sequence is in progress, do nothing."
                  (magit-file-line (expand-file-name "last" dir))))
              (cur (string-to-number
                    (magit-file-line (expand-file-name "next" dir))))
-             patch commit)
+             entries candidate-hashes)
         (while (and patches (>= i cur))
-          (setq patch (pop patches))
-          (setq commit
-                (magit-commit-oid (cadr (split-string (magit-file-line patch)))
-                                  t))
-          (cond ((and commit (= i cur))
-                 (magit-sequence-insert-commit
-                  "stop" commit 'magit-sequence-stop))
-                ((= i cur)
-                 (magit-sequence-insert-am-patch
-                  "stop" patch 'magit-sequence-stop))
-                (commit
-                 (magit-sequence-insert-commit
-                  "pick" commit 'magit-sequence-pick))
-                ((magit-sequence-insert-am-patch
-                  "pick" patch 'magit-sequence-pick)))
-          (decf i)))
+          (let* ((patch (pop patches))
+                 (cand (cadr (split-string (magit-file-line patch)))))
+            (push (list i patch cand) entries)
+            (when (and cand
+                       (string-match-p
+                        "\\`[0-9a-f]\\{40\\}\\(?:[0-9a-f]\\{24\\}\\)?\\'" cand))
+              (push cand candidate-hashes)))
+          (decf i))
+        (let ((summaries (make-hash-table :test #'equal)))
+          (when candidate-hashes
+            (dolist (line (magit-git-lines
+                           "log" "--no-walk=unsorted" "--ignore-missing"
+                           "--format=%H%x00%h%x00%s"
+                           (nreverse candidate-hashes) "--"))
+              (pcase-let ((`(,oid ,abbrev ,msg) (split-string line "\0")))
+                (puthash oid (cons abbrev msg) summaries))))
+          (pcase-dolist (`(,idx ,patch ,cand) (nreverse entries))
+            (let* ((info (and cand (gethash cand summaries)))
+                   (commit (if info
+                               cand
+                             (and cand (magit-commit-oid cand t)))))
+              (cond ((and commit (= idx cur))
+                     (magit-sequence-insert-commit
+                      "stop" commit 'magit-sequence-stop
+                      (car info) (cdr info)))
+                    ((= idx cur)
+                     (magit-sequence-insert-am-patch
+                      "stop" patch 'magit-sequence-stop))
+                    (commit
+                     (magit-sequence-insert-commit
+                      "pick" commit 'magit-sequence-pick
+                      (car info) (cdr info)))
+                    ((magit-sequence-insert-am-patch
+                      "pick" patch 'magit-sequence-pick)))))))
       (magit-sequence-insert-sequence nil "ORIG_HEAD")
       (insert ?\n))))
 
@@ -981,7 +1015,9 @@ If no such sequence is in progress, do nothing."
                    magit-file-line))
            (onto (or (magit-rev-name onto name)
                      (magit-rev-name onto "refs/heads/*") onto))
-           (name (or (magit-rev-name name "refs/heads/*") name)))
+           (name (if (and name (string-prefix-p "refs/heads/" name))
+                     (substring name 11)
+                   (or (magit-rev-name name "refs/heads/*") name))))
       (magit-insert-section (rebase-sequence)
         (magit-insert-heading (format "Rebasing %s onto %s" name onto))
         (if mergep
@@ -1040,19 +1076,32 @@ buffer (i.e., the reverse of how they will be applied)."
 (defun magit-rebase-insert-apply-sequence (onto)
   (let* ((dir (magit-gitdir))
          (rewritten
-          (mapcar (##car (split-string %))
-                  (magit-file-lines
-                   (expand-file-name "rebase-apply/rewritten" dir))))
+          (let ((ht (make-hash-table :test #'equal)))
+            (dolist (line (magit-file-lines
+                           (expand-file-name "rebase-apply/rewritten" dir)))
+              (puthash (car (split-string line)) t ht))
+            ht))
          (stop (magit-file-line
-                (expand-file-name "rebase-apply/original-commit" dir))))
+                (expand-file-name "rebase-apply/original-commit" dir)))
+         hashes)
     (dolist (patch (nreverse (cdr (magit-rebase-patches))))
       (let ((hash (cadr (split-string (magit-file-line patch)))))
-        (unless (or (member hash rewritten)
+        (unless (or (gethash hash rewritten)
                     (equal hash stop))
-          (magit-sequence-insert-commit "pick" hash 'magit-sequence-pick))))
-    (magit-sequence-insert-sequence
-     (magit-file-line (expand-file-name "rebase-apply/original-commit" dir))
-     onto)))
+          (push hash hashes))))
+    (setq hashes (nreverse hashes))
+    (let ((summaries (make-hash-table :test #'equal)))
+      (when hashes
+        (dolist (line (magit-git-lines
+                       "log" "--no-walk=unsorted" "--ignore-missing"
+                       "--format=%H%x00%h%x00%s" hashes "--"))
+          (pcase-let ((`(,oid ,abbrev ,msg) (split-string line "\0")))
+            (puthash oid (cons abbrev msg) summaries))))
+      (dolist (hash hashes)
+        (let ((info (gethash hash summaries)))
+          (magit-sequence-insert-commit "pick" hash 'magit-sequence-pick
+                                        (car info) (cdr info)))))
+    (magit-sequence-insert-sequence stop onto)))
 
 (defun magit-rebase-patches ()
   (directory-files (expand-file-name "rebase-apply" (magit-gitdir))
