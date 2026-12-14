@@ -31,7 +31,10 @@
 
 (require 'magit)
 
-(require 'bookmark)
+(defvar bookmark-make-record-function)
+(declare-function bookmark-make-record-default "bookmark" (&optional no-file no-context posn))
+(declare-function bookmark-prop-get "bookmark" (bookmark prop))
+(declare-function bookmark-prop-set "bookmark" (bookmark prop val))
 
 (declare-function ediff-quit "ediff-util" (reverse-default-keep-variants))
 
@@ -341,6 +344,7 @@ Age is tracked in seconds.  If nil, only use `magit--blob-cache-limit'.")
 ;;; Blob Bookmarks
 
 (defun magit--make-blob-bookmark ()
+  (require 'bookmark)
   (let* ((obj (or magit-buffer-revision
                   magit-buffer-blob-oid))
          (bookmark (cons nil (bookmark-make-record-default 'no-file))))
@@ -356,6 +360,7 @@ Age is tracked in seconds.  If nil, only use `magit--blob-cache-limit'.")
     bookmark))
 
 (defun magit--handle-blob-bookmark (bookmark)
+  (require 'bookmark)
   (pop-to-buffer-same-window
    (magit-find-file-noselect (bookmark-prop-get bookmark 'revision)
                              (bookmark-prop-get bookmark 'filename)

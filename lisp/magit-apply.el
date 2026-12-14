@@ -33,7 +33,17 @@
 (require 'magit-diff)
 (require 'magit-wip)
 
-(require 'dired)
+(defvar dired-recursive-deletes)
+(declare-function dired-delete-file "dired" (file &optional recursive trash))
+(declare-function dired-clean-up-after-deletion "dired" (fn))
+(defvar smerge-begin-re)
+(declare-function smerge-keep-all "smerge-mode" ())
+(declare-function smerge-keep-base "smerge-mode" ())
+(declare-function smerge-keep-current "smerge-mode" ())
+(declare-function smerge-keep-lower "smerge-mode" ())
+(declare-function smerge-keep-upper "smerge-mode" ())
+(declare-function smerge-match-conflict "smerge-mode" ())
+(declare-function smerge-start-session "smerge-mode" (&optional interactive))
 (require 'transient) ; See #3732.
 
 ;; For `magit-apply'
@@ -682,6 +692,7 @@ of a side, then keep that side without prompting."
         (error "Refusing to delete %S, too dangerous" file))
       (pcase (nth 3 (assoc file status))
         ((guard (memq diff-type '(unstaged untracked)))
+         (require 'dired)
          (dired-delete-file file dired-recursive-deletes
                             magit-delete-by-moving-to-trash)
          (dired-clean-up-after-deletion file))
@@ -872,6 +883,7 @@ the diff for that commit is saved."
   (magit-call-smerge #'smerge-keep-all))
 
 (defun magit-call-smerge (fn)
+  (require 'smerge-mode)
   (pcase-let* ((file (magit-file-at-point t t))
                (keep (get-file-buffer file))
                (`(,buf ,pos) (magit-diff-visit-file--noselect))

@@ -30,7 +30,9 @@
 
 (require 'magit-base)
 
-(require 'server)
+(defvar server-clients)
+(declare-function server-quote-arg "server" (arg))
+(declare-function server-send-string "server" (proc string))
 
 ;; From `magit-branch'.
 (defvar magit-branch-prefer-remote-upstream)
@@ -3673,11 +3675,12 @@ be called by Git hooks."
 
 (defun magit--client-message (format-string &rest args)
   ;; See `server-process-filter'.
-  (let ((msg (format "-print %s\n"
-                     (server-quote-arg
-                      (apply #'format-message format-string args)))))
-    (dolist (client server-clients)
-      (server-send-string client msg))))
+  (when (bound-and-true-p server-clients)
+    (let ((msg (format "-print %s\n"
+                       (server-quote-arg
+                        (apply #'format-message format-string args)))))
+      (dolist (client server-clients)
+        (server-send-string client msg)))))
 
 ;;; _
 

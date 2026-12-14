@@ -795,7 +795,9 @@ For X11 something like ~/.xinitrc should work.\n"
 (unless (bound-and-true-p byte-compile-current-file)
   (if after-init-time
       (progn (magit-startup-asserts)
-             (magit-version nil nil t))
+             (if noninteractive
+                 (magit-version nil nil t)
+               (run-with-idle-timer 1 nil #'magit-version nil nil t)))
     (add-hook 'after-init-hook #'magit-startup-asserts t)
     (add-hook 'after-init-hook #'magit-version t)))
 

@@ -35,8 +35,11 @@
 (eval-when-compile (require 'ansi-color))
 (require 'diff-mode)
 (require 'image)
-(require 'smerge-mode)
-(require 'which-func)
+
+(defvar smerge-command-prefix)
+(defvar smerge-refine-ignore-whitespace)
+(declare-function smerge-start-session "smerge-mode" (&optional interactive))
+(declare-function which-function "which-func" ())
 
 ;; For `magit-diff--get-value'
 (defvar magit-status-use-buffer-arguments)
@@ -259,7 +262,10 @@ the new `futur' package, which itself still under heavy development."
                  (const :tag "Fontify each hunk when moving to it" t)))
 (put 'magit-diff-fontify-hunk 'permanent-local t) ;< 31.1
 
-(defcustom magit-diff-refine-ignore-whitespace smerge-refine-ignore-whitespace
+(defcustom magit-diff-refine-ignore-whitespace
+  (if (boundp 'smerge-refine-ignore-whitespace)
+      smerge-refine-ignore-whitespace
+    t)
   "Whether to ignore whitespace changes in word-granularity differences."
   :package-version '(magit . "3.0.0")
   :set-after '(smerge-refine-ignore-whitespace)
@@ -2159,6 +2165,7 @@ the Magit-Status buffer for DIRECTORY."
     (nreverse value)))
 
 (defun magit-diff--modified-defuns-1 (rev file lines)
+  (require 'which-func)
   (with-current-buffer (magit-find-file-noselect rev file t t)
     (save-excursion
       (save-restriction
@@ -2549,7 +2556,9 @@ keymap is the parent of their keymaps."
 
 (defvar magit-hunk-section-map
   (let ((map (make-sparse-keymap))
-        (key (key-description smerge-command-prefix)))
+        (key (key-description (if (boundp 'smerge-command-prefix)
+                                  smerge-command-prefix
+                                "\C-c^"))))
     (when (key-valid-p key)
       (keymap-set map key magit-hunk-section-smerge-map))
     (set-keymap-parent map magit-diff-section-base-map)

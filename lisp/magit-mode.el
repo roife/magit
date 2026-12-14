@@ -31,11 +31,11 @@
 (require 'magit-base)
 (require 'magit-git)
 
-(require 'benchmark)
-(require 'browse-url)
 (require 'help-mode)
 
 (require 'transient)
+
+(declare-function browse-url "browse-url" (url &rest args))
 
 (defvar bookmark-make-record-function)
 
@@ -1705,12 +1705,15 @@ The additional output can be found in the *Messages* buffer."
     ((not hook))
     (magit-refresh-verbose
      (message "Running %s..." hook)
-     (message "Running %s...done (%.3fs)" hook
-              (benchmark-elapse
-                (run-hook-wrapped
-                 hook
-                 (lambda (fn)
-                   (message "  %-50s %f" fn (benchmark-elapse (funcall fn))))))))
+     (let ((start (current-time)))
+       (run-hook-wrapped
+        hook
+        (lambda (fn)
+          (let ((fn-start (current-time)))
+            (funcall fn)
+            (message "  %-50s %f" fn (float-time (time-since fn-start))))))
+       (message "Running %s...done (%.3fs)" hook
+                (float-time (time-since start)))))
     ((run-hooks hook))))
 
 (defun magit-file-region-line-numbers ()
