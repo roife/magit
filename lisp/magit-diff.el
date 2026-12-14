@@ -3743,75 +3743,109 @@ actually a `diff' but a `diffstat' section."
 (cl-defmethod magit-section-paint ((section magit-hunk-section) highlight)
   (unless magit-diff-highlight-hunk-body
     (setq highlight nil))
-  (let ((end (oref section end))
-        (merging (looking-at "@@@"))
-        (diff-type (magit-diff-type))
-        (sign-face-side nil)
-        (line-face-side nil)
-        (tab-width (magit-diff-tab-width
-                    (magit-section-parent-value section))))
+  (let* ((first-paint (null (oref section painted)))
+         (end (oref section end))
+         (merging (looking-at "@@@"))
+         (prefix-len (if merging 2 1))
+         (diff-type (and first-paint (magit-diff-type)))
+         (sign-face-side nil)
+         (line-face-side nil)
+         (tab-width (and first-paint
+                         (magit-diff-tab-width
+                          (magit-section-parent-value section))))
+         (tab-spec (and tab-width (list 'space :width tab-width)))
+         (ws-enabled (and first-paint
+                          magit-diff-paint-whitespace
+                          (or (not (memq magit-diff-paint-whitespace
+                                         '(uncommitted status)))
+                              (memq diff-type '(staged unstaged)))))
+         (ws-indent (and ws-enabled
+                         (if (local-variable-p 'magit-diff-highlight-indentation)
+                             magit-diff-highlight-indentation
+                           (setq-local
+                            magit-diff-highlight-indentation
+                            (cdr (seq-find
+                                  (##string-match-p (car %) default-directory)
+                                  (reverse
+                                   (default-value
+                                    'magit-diff-highlight-indentation))))))))
+         (added-face   (if highlight 'magit-diff-added-highlight   'magit-diff-added))
+         (removed-face (if highlight 'magit-diff-removed-highlight 'magit-diff-removed))
+         (context-face (if highlight 'magit-diff-context-highlight 'magit-diff-context)))
     (forward-line)
     (while (< (point) end)
-      (let ((bol (point))
-            (eol (pos-eol))
-            (sign-face nil)
-            (line-face nil))
-        (when (and magit-diff-hide-trailing-cr-characters
+      (let* ((bol (point))
+             (eol (pos-eol))
+             (c1 (char-after bol))
+             (c2 (and merging (< (1+ bol) eol) (char-after (1+ bol))))
+             (sign-face nil)
+             (line-face nil))
+        (when (and first-paint
+                   magit-diff-hide-trailing-cr-characters
+                   (> eol bol)
                    (char-equal ?\r (char-before eol)))
           (put-text-property (1- eol) eol 'invisible t))
         (cond
-          ((looking-at "^\\+\\+?\\([<=|>]\\)\\{7\\}")
-           (setq line-face
-                 (pcase (match-str 1)
-                   ("<" 'magit-diff-our-heading)
-                   ("|" 'magit-diff-base-heading)
-                   ("=" 'magit-diff-their-heading)
-                   (">" 'magit-diff-their-heading)))
-           (setq sign-face-side
-                 (pcase (match-str 1)
-                   ("<" 'magit-diff-our-indicator)
-                   ("|" 'magit-diff-base-indicator)
-                   ("=" 'magit-diff-their-indicator)
-                   (">" nil)))
-           (setq line-face-side
-                 (pcase (list (match-str 1) highlight)
-                   ('("<" nil) 'magit-diff-our)
-                   ('("<"   t) 'magit-diff-our-highlight)
-                   ('("|" nil) 'magit-diff-base)
-                   ('("|"   t) 'magit-diff-base-highlight)
-                   ('("=" nil) 'magit-diff-their)
-                   ('("="   t) 'magit-diff-their-highlight)
-                   ;; `(">" ,_) results in bogus warning.
-                   ('(">" nil) nil)
-                   ('(">"   t) nil))))
-          ((looking-at (if merging "^\\(\\+\\| \\+\\)" "^\\+"))
-           (magit-diff-paint-tab merging tab-width)
-           (magit-diff-paint-whitespace merging 'added diff-type)
+          ((and (eq c1 ?+)
+                (>= (- eol bol) 8)
+                (looking-at "^\\+\\+?\\([<=|>]\\)\\{7\\}"))
+           (let ((m (match-str 1)))
+             (setq line-face
+                   (pcase m
+                     ("<" 'magit-diff-our-heading)
+                     ("|" 'magit-diff-base-heading)
+                     ("=" 'magit-diff-their-heading)
+                     (">" 'magit-diff-their-heading)))
+             (setq sign-face-side
+                   (pcase m
+                     ("<" 'magit-diff-our-indicator)
+                     ("|" 'magit-diff-base-indicator)
+                     ("=" 'magit-diff-their-indicator)
+                     (">" nil)))
+             (setq line-face-side
+                   (pcase (list m highlight)
+                     ('("<" nil) 'magit-diff-our)
+                     ('("<"   t) 'magit-diff-our-highlight)
+                     ('("|" nil) 'magit-diff-base)
+                     ('("|"   t) 'magit-diff-base-highlight)
+                     ('("=" nil) 'magit-diff-their)
+                     ('("="   t) 'magit-diff-their-highlight)
+                     ('(">" nil) nil)
+                     ('(">"   t) nil)))))
+          ((if merging
+               (or (eq c1 ?+) (and (eq c1 ?\s) (eq c2 ?+)))
+             (eq c1 ?+))
+           (when first-paint
+             (magit-diff-paint-tab merging tab-width tab-spec)
+             (when ws-enabled
+               (magit-diff-paint-whitespace merging 'added diff-type
+                                            bol eol ws-indent)))
            (cond (line-face-side
                   (setq sign-face sign-face-side)
                   (setq line-face line-face-side))
                  (t
                   (setq sign-face 'magit-diff-added-indicator)
-                  (setq line-face (if highlight
-                                      'magit-diff-added-highlight
-                                    'magit-diff-added)))))
-          ((looking-at (if merging "^\\(-\\| -\\)" "^-"))
-           (magit-diff-paint-tab merging tab-width)
-           (magit-diff-paint-whitespace merging 'removed diff-type)
+                  (setq line-face added-face))))
+          ((if merging
+               (or (eq c1 ?-) (and (eq c1 ?\s) (eq c2 ?-)))
+             (eq c1 ?-))
+           (when first-paint
+             (magit-diff-paint-tab merging tab-width tab-spec)
+             (when ws-enabled
+               (magit-diff-paint-whitespace merging 'removed diff-type
+                                            bol eol ws-indent)))
            (setq sign-face 'magit-diff-removed-indicator)
-           (setq line-face (if highlight
-                               'magit-diff-removed-highlight
-                             'magit-diff-removed)))
+           (setq line-face removed-face))
           (t
-           (magit-diff-paint-tab merging tab-width)
-           (magit-diff-paint-whitespace merging 'context diff-type)
-           (setq line-face (if highlight
-                               'magit-diff-context-highlight
-                             'magit-diff-context))))
+           (when first-paint
+             (magit-diff-paint-tab merging tab-width tab-spec)
+             (when ws-enabled
+               (magit-diff-paint-whitespace merging 'context diff-type
+                                            bol eol ws-indent)))
+           (setq line-face context-face)))
         (put-text-property bol (1+ eol) 'font-lock-face line-face)
         (when (and sign-face magit-diff-use-indicator-faces)
-          (magit--add-face-text-property
-           bol (+ bol (if merging 2 1)) sign-face)))
+          (magit--add-face-text-property bol (+ bol prefix-len) sign-face)))
       (forward-line)))
   (unless (magit--meta-hunk-p section)
     (when (eq magit-diff-fontify-hunk 'all)
@@ -3846,15 +3880,15 @@ actually a `diff' but a `diffstat' section."
        (setf (alist-get file magit-diff--tab-width-cache nil nil #'equal)
              nil))))) ; The buffer is too large.  Don't check size again.
 
-(defun magit-diff-paint-tab (merging width)
-  (save-excursion
-    (forward-char (if merging 2 1))
-    (while (= (char-after) ?\t)
-      (put-text-property (point) (1+ (point))
-                         'display (list 'space :width width))
-      (forward-char))))
+(defun magit-diff-paint-tab (merging width &optional tab-spec)
+  (let ((pos (+ (point) (if merging 2 1)))
+        (spec (or tab-spec (list 'space :width width))))
+    (while (eq (char-after pos) ?\t)
+      (put-text-property pos (1+ pos) 'display spec)
+      (setq pos (1+ pos)))))
 
-(defun magit-diff-paint-whitespace (merging line-type diff-type)
+(defun magit-diff-paint-whitespace (merging line-type diff-type
+                                            &optional bol eol indent)
   (when (and magit-diff-paint-whitespace
              (or (not (memq magit-diff-paint-whitespace '(uncommitted status)))
                  (memq diff-type '(staged unstaged)))
@@ -3862,31 +3896,47 @@ actually a `diff' but a `diffstat' section."
                (added   t)
                (removed (memq magit-diff-paint-whitespace-lines '(all both)))
                (context (memq magit-diff-paint-whitespace-lines '(all)))))
-    (let ((prefix (if merging "^[-\\+\s]\\{2\\}" "^[-\\+\s]"))
-          (indent
-           (if (local-variable-p 'magit-diff-highlight-indentation)
-               magit-diff-highlight-indentation
-             (setq-local
-              magit-diff-highlight-indentation
-              (cdr (seq-find (##string-match-p (car %) default-directory)
-                             (nreverse
-                              (default-value
-                               'magit-diff-highlight-indentation))))))))
+    (let* ((bol (or bol (point)))
+           (eol (or eol (pos-eol)))
+           (prefix-len (if merging 2 1))
+           (content-beg (+ bol prefix-len)))
       (when (and magit-diff-highlight-trailing
-                 (looking-at (concat prefix ".*?\\([ \t]+\\)?$")))
-        (let ((ov (make-overlay (match-beginning 1) (match-end 1) nil t)))
-          (overlay-put ov 'font-lock-face 'magit-diff-whitespace-warning)
-          (overlay-put ov 'priority 2)
-          (overlay-put ov 'evaporate t)))
-      (when (or (and (eq indent 'tabs)
-                     (looking-at (concat prefix "\\( *\t[ \t]*\\)")))
-                (and (integerp indent)
-                     (looking-at (format "%s\\([ \t]* \\{%s,\\}[ \t]*\\)"
-                                         prefix indent))))
-        (let ((ov (make-overlay (match-beginning 1) (match-end 1) nil t)))
-          (overlay-put ov 'font-lock-face 'magit-diff-whitespace-warning)
-          (overlay-put ov 'priority 2)
-          (overlay-put ov 'evaporate t))))))
+                 (> eol content-beg))
+        (let ((end eol))
+          (when (eq (char-before end) ?\r)
+            (setq end (1- end)))
+          (when (and (> end content-beg)
+                     (memq (char-before end) '(?\s ?\t)))
+            (let ((beg (save-excursion
+                         (goto-char end)
+                         (skip-chars-backward " \t" content-beg)
+                         (point))))
+              (let ((ov (make-overlay beg end nil t)))
+                (overlay-put ov 'font-lock-face 'magit-diff-whitespace-warning)
+                (overlay-put ov 'priority 2)
+                (overlay-put ov 'evaporate t))))))
+      (let ((indent (or indent
+                        (if (local-variable-p 'magit-diff-highlight-indentation)
+                            magit-diff-highlight-indentation
+                          (setq-local
+                           magit-diff-highlight-indentation
+                           (cdr (seq-find
+                                 (##string-match-p (car %) default-directory)
+                                 (reverse
+                                  (default-value
+                                   'magit-diff-highlight-indentation)))))))))
+        (when (and indent (> eol content-beg)
+                   (memq (char-after content-beg) '(?\s ?\t)))
+          (let ((prefix (if merging "^[-\\+\s]\\{2\\}" "^[-\\+\s]")))
+            (when (or (and (eq indent 'tabs)
+                           (looking-at (concat prefix "\\( *\t[ \t]*\\)")))
+                      (and (integerp indent)
+                           (looking-at (format "%s\\([ \t]* \\{%s,\\}[ \t]*\\)"
+                                               prefix indent))))
+              (let ((ov (make-overlay (match-beginning 1) (match-end 1) nil t)))
+                (overlay-put ov 'font-lock-face 'magit-diff-whitespace-warning)
+                (overlay-put ov 'priority 2)
+                (overlay-put ov 'evaporate t)))))))))
 
 ;;;; Refinement
 

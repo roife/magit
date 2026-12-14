@@ -1762,14 +1762,16 @@ evaluated its BODY.  Admittedly that's a bit of a hack."
 
 (defun magit-section-update-highlight (&optional force)
   (let ((section (magit-current-section))
-        (focused (magit-focused-sections)))
+        (changed nil))
     (cond
       ((or force
            magit-section-highlight-force-update
            (xor magit-section-pre-command-region-p (region-active-p))
            (not (eq magit-section-pre-command-section section)))
+       (setq changed t)
        (let ((inhibit-read-only t)
              (deactivate-mark nil)
+             (focused (magit-focused-sections))
              (selection (magit-region-sections)))
          (mapc #'delete-overlay magit-section-highlight-overlays)
          (mapc #'delete-overlay magit-section-selection-overlays)
@@ -1785,18 +1787,40 @@ evaluated its BODY.  Admittedly that's a bit of a hack."
                (t
                 (mapc #'magit-section-highlight selection)
                 (magit-section-highlight-selection selection)))
-         (dolist (section (cl-union magit-section-highlighted-sections focused))
-           (when (slot-boundp section 'painted)
-             (magit-section-update-paint section focused)))
+         (when (or magit-section-highlighted-sections focused)
+           (let ((focused-set (make-hash-table :test #'eq
+                                               :size (max 16 (length focused))))
+                 (seen (make-hash-table
+                        :test #'eq
+                        :size (max 16 (+ (length magit-section-highlighted-sections)
+                                         (length focused)))))
+                 (next-highlighted nil))
+             (dolist (s focused)
+               (puthash s t focused-set))
+             (dolist (s magit-section-highlighted-sections)
+               (unless (gethash s seen)
+                 (puthash s t seen)
+                 (when (and (slot-boundp s 'painted)
+                            (magit-section--update-paint-1 s focused-set))
+                   (push s next-highlighted))))
+             (dolist (s focused)
+               (unless (gethash s seen)
+                 (puthash s t seen)
+                 (when (and (slot-boundp s 'painted)
+                            (magit-section--update-paint-1 s focused-set))
+                   (push s next-highlighted))))
+             (setq magit-section-highlighted-sections next-highlighted)))
          (restore-buffer-modified-p nil)))
       ((and (eq magit-section-pre-command-section section)
             magit-section-selection-overlays
             (region-active-p)
             (not (magit-region-sections)))
+       (setq changed t)
        (mapc #'delete-overlay magit-section-selection-overlays)
        (setq magit-section-selection-overlays nil)))
     (setq magit-section-highlight-force-update nil)
-    (magit-section-maybe-paint-visibility-ellipses)))
+    (when (or changed (region-active-p))
+      (magit-section-maybe-paint-visibility-ellipses))))
 
 (cl-defmethod magit-section-highlight ((section magit-section))
   (pcase-let*
@@ -1851,33 +1875,35 @@ evaluated its BODY.  Admittedly that's a bit of a hack."
 
 ;;; Paint
 
+(defun magit-section--update-paint-1 (section focused-set)
+  "Update paint state of SECTION using hash-set FOCUSED-SET.
+Return non-nil if SECTION should remain in `magit-section-highlighted-sections'."
+  (unless (magit-section-hidden section)
+    (let ((in-focus (if (hash-table-p focused-set)
+                        (gethash section focused-set)
+                      (memq section focused-set)))
+          (painted (oref section painted)))
+      (cl-flet ((paint (highlight)
+                  (with-silent-modifications
+                    (save-excursion
+                      (goto-char (oref section start))
+                      (magit-section-paint section highlight)))))
+        (cond
+          ((and in-focus (or (null painted) (eq painted 'plain)))
+           (paint t)
+           t)
+          ((and in-focus (eq painted 'highlight))
+           t)
+          ((and (not in-focus) (or (null painted) (eq painted 'highlight)))
+           (paint nil)
+           nil)
+          (t nil))))))
+
 (defun magit-section-update-paint (section focused-sections)
-  (cl-flet ((paint (highlight)
-              (with-silent-modifications
-                (save-excursion
-                  (goto-char (oref section start))
-                  (magit-section-paint section highlight))))
-            (unregister ()
-              (setq magit-section-highlighted-sections
-                    (delq section magit-section-highlighted-sections))))
-    (if (magit-section-hidden section)
-        ;; If the section is highlighted but unfocused, it remains
-        ;; highlighted, but `magit-section--opportunistic-paint' via
-        ;; `magit-section-show' will unhighlight on expansion, and
-        ;; before then (or if a refresh occurs first) it doesn't matter.
-        (unregister)
-      (pcase (list (if (memq section focused-sections) 'focus 'unfocus)
-                   (oref section painted))
-        (`(focus ,(or 'nil 'plain))
-         (paint t)
-         (cl-pushnew section magit-section-highlighted-sections))
-        (`(focus highlight)
-         (cl-pushnew section magit-section-highlighted-sections))
-        (`(unfocus ,(or 'nil 'highlight))
-         (paint nil)
-         (unregister))
-        ('(unfocus plain)
-         (unregister))))))
+  (if (magit-section--update-paint-1 section focused-sections)
+      (cl-pushnew section magit-section-highlighted-sections :test #'eq)
+    (setq magit-section-highlighted-sections
+          (delq section magit-section-highlighted-sections))))
 
 (cl-defmethod magit-section-paint ((section magit-section) _highlight)
   (error "Slot `paint' bound but `magit-section-paint' not implemented for `%s'"
@@ -1889,7 +1915,7 @@ evaluated its BODY.  Admittedly that's a bit of a hack."
     (if magit--refreshing-buffer-p
         ;; Defer to `magit-section-update-highlight'.
         (unless (oref section painted)
-          (cl-pushnew section magit-section-highlighted-sections))
+          (push section magit-section-highlighted-sections))
       (magit-section-update-paint section (magit-focused-sections)))))
 
 (cl-defmethod magit-section--refine ((_section magit-section)))
@@ -2082,8 +2108,9 @@ When `magit-section-preserve-visibility' is nil, return nil."
   ;; This is needed because we hide the body instead of "the body
   ;; except the final newline and additionally the newline before
   ;; the body"; otherwise we could use `buffer-invisibility-spec'.
-  (when-let* ((indicator (car (magit-section-visibility-indicator)))
-              (_(stringp indicator)))
+  (when-let* ((vis (magit-section-visibility-indicator))
+              (indicator (car vis))
+              (_(and (stringp indicator) (cdr vis))))
     (let* ((sections (append magit--ellipses-sections
                              (setq magit--ellipses-sections
                                    (or (magit-region-sections)
