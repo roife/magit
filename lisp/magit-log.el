@@ -1415,11 +1415,12 @@ Do not add this to a hook variable."
       (ansi-color-apply-on-region (point-min) (point-max))))
   (when (eq style 'cherry)
     (reverse-region (point-min) (point-max)))
-  (let ((magit-log-count 0))
+  (let ((magit-log-count 0)
+        (abbrev-cell (list nil)))
     (when (looking-at "^\\.\\.\\.")
       (magit-delete-line))
     (magit-wash-sequence (apply-partially #'magit-log-wash-rev style
-                                          (magit-abbrev-length)))
+                                          abbrev-cell))
     (if (derived-mode-p 'magit-log-mode 'magit-reflog-mode)
         (when (eq magit-log-count (magit-log-get-commit-limit))
           (magit-insert-section (longer)
@@ -1565,11 +1566,13 @@ Do not add this to a hook variable."
                 (magit-insert-heading))
               (delete-char (if (looking-at "\n") 1 4))
               (magit-diff-wash-diffs (list "--stat") limit))
-          (when align
-            (setq align (make-string (1+ abbrev) ?\s)))
           (when (and (not (eobp)) (not (looking-at non-graph-re)))
             (when align
-              (setq align (make-string (1+ abbrev) ?\s)))
+              (let ((len (if (consp abbrev)
+                             (or (car abbrev)
+                                 (setcar abbrev (magit-abbrev-length)))
+                           abbrev)))
+                (setq align (make-string (1+ len) ?\s))))
             (while (and (not (eobp)) (not (looking-at non-graph-re)))
               (when align
                 (save-excursion (insert align)))
@@ -2041,31 +2044,34 @@ then show the last `magit-log-section-commit-count' commits."
     (if (or (not upstream)
             (magit-rev-ancestor-p "HEAD" upstream))
         (magit-insert-recent-commits 'unpushed "@{upstream}..")
-      (magit-insert-unpushed-to-upstream))))
+      (magit-insert-unpushed-to-upstream upstream))))
 
-(defun magit-insert-unpushed-to-upstream ()
+(defun magit-insert-unpushed-to-upstream (&optional upstream)
   "Insert commits that haven't been pushed to the upstream yet."
-  (when (magit-git-success "rev-parse" "@{upstream}")
+  (when (or upstream (magit-git-success "rev-parse" "@{upstream}"))
     (magit-insert-section (unpushed "@{upstream}..")
       (magit-insert-heading
         (format (propertize "Unmerged into %s."
                             'font-lock-face 'magit-section-heading)
-                (magit-get-upstream-branch)))
+                (or upstream (magit-get-upstream-branch))))
       (magit--insert-log nil "@{upstream}.." magit-buffer-log-args)
       (magit-log-insert-child-count))))
 
 (defun magit-insert-recent-commits (&optional type value)
   "Insert section showing recent commits.
 Show the last `magit-log-section-commit-count' commits."
-  (let* ((start (format "HEAD~%s" magit-log-section-commit-count))
-         (range (and (magit-rev-verify start)
-                     (concat start "..HEAD"))))
+  (let* ((graph (member "--graph" magit-buffer-log-args))
+         (range (and (or (not value) graph)
+                     (let ((start (format "HEAD~%s"
+                                          magit-log-section-commit-count)))
+                       (and (magit-rev-verify start)
+                            (concat start "..HEAD"))))))
     (magit-insert-section ((eval (or type 'recent))
                            (or value range)
                            t)
       (magit-insert-heading "Recent commits")
       (magit--insert-log nil
-        (and (member "--graph" magit-buffer-log-args) range)
+        (and graph range)
         (cons (format "-n%d" magit-log-section-commit-count)
               (seq-remove (##string-prefix-p "-n" %)
                           magit-buffer-log-args))))))
@@ -2094,7 +2100,7 @@ Show the last `magit-log-section-commit-count' commits."
                      (magit-get-upstream-branch))
               (or (memq 'magit-insert-unpulled-from-upstream
                         magit-status-sections-hook)
-                  (memq 'magit-insert-unpulled-from-upstream-or-recent
+                  (memq 'magit-insert-unpushed-to-upstream-or-recent
                         magit-status-sections-hook))))))
 
 (defun magit-log-insert-child-count ()

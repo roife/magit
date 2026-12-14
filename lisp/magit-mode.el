@@ -1103,37 +1103,43 @@ The arguments are for internal use."
     (let ((magit--refreshing-buffer-p t)
           (magit--refresh-start-time (current-time))
           (magit--refresh-cache (or magit--refresh-cache (list (cons 0 0))))
+          (magit--refresh-stderr-file (or magit--refresh-stderr-file (list nil)))
+          (own-stderr (not magit--refresh-stderr-file))
           (action (if created "Creating" "Refreshing")))
-      (when magit-refresh-verbose
-        (message "%s buffer `%s'..." action (buffer-name)))
-      (cond
-        (created
-         (funcall refresh)
-         (cond ((and select-section (funcall select-section)))
-               (initial-section (funcall initial-section))))
-        (t
-         (deactivate-mark)
-         (setq magit-section-pre-command-section nil)
-         (setq magit-section-highlight-overlays nil)
-         (setq magit-section-selection-overlays nil)
-         (setq magit-section-highlighted-sections nil)
-         (setq magit-section-focused-sections nil)
-         (let ((positions (magit--refresh-buffer-get-positions)))
-           (funcall refresh)
-           (cond ((and select-section (funcall select-section)))
-                 ((magit--refresh-buffer-set-positions positions))))))
-      (let ((magit-section-cache-visibility nil))
-        (magit-section-show magit-root-section))
-      (run-hooks 'magit-refresh-buffer-hook)
-      (magit-section-update-highlight)
-      (when-let ((_(bound-and-true-p hi-lock-mode))
-                 (fn (hi-lock-revert-buffer-rehighlight)))
-        (funcall fn))
-      (set-buffer-modified-p nil)
-      (push (current-buffer) magit-section--refreshed-buffers)
-      (when magit-refresh-verbose
-        (message "%s buffer `%s'...done (%.3fs)" action (buffer-name)
-                 (float-time (time-since magit--refresh-start-time)))))))
+      (unwind-protect
+          (progn
+            (when magit-refresh-verbose
+              (message "%s buffer `%s'..." action (buffer-name)))
+            (cond
+              (created
+               (funcall refresh)
+               (cond ((and select-section (funcall select-section)))
+                     (initial-section (funcall initial-section))))
+              (t
+               (deactivate-mark)
+               (setq magit-section-pre-command-section nil)
+               (setq magit-section-highlight-overlays nil)
+               (setq magit-section-selection-overlays nil)
+               (setq magit-section-highlighted-sections nil)
+               (setq magit-section-focused-sections nil)
+               (let ((positions (magit--refresh-buffer-get-positions)))
+                 (funcall refresh)
+                 (cond ((and select-section (funcall select-section)))
+                       ((magit--refresh-buffer-set-positions positions))))))
+            (let ((magit-section-cache-visibility nil))
+              (magit-section-show magit-root-section))
+            (run-hooks 'magit-refresh-buffer-hook)
+            (magit-section-update-highlight)
+            (when-let ((_(bound-and-true-p hi-lock-mode))
+                       (fn (hi-lock-revert-buffer-rehighlight)))
+              (funcall fn))
+            (set-buffer-modified-p nil)
+            (push (current-buffer) magit-section--refreshed-buffers)
+            (when magit-refresh-verbose
+              (message "%s buffer `%s'...done (%.3fs)" action (buffer-name)
+                       (float-time (time-since magit--refresh-start-time)))))
+        (when (and own-stderr (car magit--refresh-stderr-file))
+          (ignore-errors (delete-file (car magit--refresh-stderr-file))))))))
 
 (defun magit--refresh-buffer-function ()
   (let ((fn (intern (format "%s-refresh-buffer"

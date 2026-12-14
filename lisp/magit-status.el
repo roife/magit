@@ -671,14 +671,20 @@ arguments are for internal use only."
           (insert
            (cond
              (upstream
-              (concat (and magit-status-show-hashes-in-headers
-                           (concat (propertize (magit-rev-format "%h" upstream)
-                                               'font-lock-face 'magit-hash)
-                                   " "))
-                      upstream " "
-                      (magit-log--wash-summary
-                       (or (magit-rev-format "%s" upstream)
-                           "(no commit message)"))))
+              (if magit-status-show-hashes-in-headers
+                  (let* ((line (magit-rev-format "%h%x00%s" upstream))
+                         (sep  (and line (string-search "\0" line)))
+                         (hash (if sep (substring line 0 sep) (or line "")))
+                         (msg  (if (and sep (< (1+ sep) (length line)))
+                                   (substring line (1+ sep))
+                                 "(no commit message)")))
+                    (concat (propertize hash 'font-lock-face 'magit-hash)
+                            " " upstream " "
+                            (magit-log--wash-summary msg)))
+                (concat upstream " "
+                        (magit-log--wash-summary
+                         (or (magit-rev-format "%s" upstream)
+                             "(no commit message)")))))
              ((magit--unnamed-upstream-p remote merge)
               (concat (propertize merge  'font-lock-face 'magit-branch-remote)
                       " from "
@@ -708,14 +714,20 @@ arguments are for internal use only."
       (insert
        (cond-let
          ((magit-rev-verify target)
-          (concat (and magit-status-show-hashes-in-headers
-                       (concat (propertize (magit-rev-format "%h" target)
-                                           'font-lock-face 'magit-hash)
-                               " "))
-                  target " "
-                  (magit-log--wash-summary
-                   (or (magit-rev-format "%s" target)
-                       "(no commit message)"))))
+          (if magit-status-show-hashes-in-headers
+              (let* ((line (magit-rev-format "%h%x00%s" target))
+                     (sep  (and line (string-search "\0" line)))
+                     (hash (if sep (substring line 0 sep) (or line "")))
+                     (msg  (if (and sep (< (1+ sep) (length line)))
+                               (substring line (1+ sep))
+                             "(no commit message)")))
+                (concat (propertize hash 'font-lock-face 'magit-hash)
+                        " " target " "
+                        (magit-log--wash-summary msg)))
+            (concat target " "
+                    (magit-log--wash-summary
+                     (or (magit-rev-format "%s" target)
+                         "(no commit message)")))))
          [[remote (magit-get-push-remote branch)]]
          ((magit-remote-p remote)
           (concat target " "

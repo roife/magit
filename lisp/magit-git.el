@@ -611,14 +611,22 @@ If `magit-git-debug' is non-nil and the exit code is non-zero, then
 insert the run command and stderr into the process buffer."
   (apply #'magit--git-insert nil args))
 
+(defvar magit--refresh-stderr-file nil)
+(defvar magit--refresh-stderr-in-use nil)
+
 (defun magit--git-insert (return-error &rest args)
   (setq args (flatten-tree args))
   (if (or return-error magit-git-debug)
-      (let (log)
+      (let* ((reusable (and magit--refresh-stderr-file
+                            (not magit--refresh-stderr-in-use)))
+             (magit--refresh-stderr-in-use (or reusable magit--refresh-stderr-in-use))
+             (log (if reusable
+                      (or (car magit--refresh-stderr-file)
+                          (setcar magit--refresh-stderr-file
+                                  (make-nearby-temp-file "magit-stderr")))
+                    (make-nearby-temp-file "magit-stderr"))))
         (unwind-protect
             (let (exit errmsg)
-              (setq log (make-nearby-temp-file "magit-stderr"))
-              (delete-file log)
               (setq exit (magit-process-git (list t log) args))
               (when (or (> exit 0) (eq magit-git-debug 'include-success))
                 (when (file-exists-p log)
@@ -649,7 +657,8 @@ insert the run command and stderr into the process buffer."
                                 "Git returned with exit-code" exit))))
               (or (and return-error errmsg)
                   exit))
-          (ignore-errors (delete-file log))))
+          (unless reusable
+            (ignore-errors (delete-file log)))))
     (magit-process-git (list t nil) args)))
 
 (defun magit--locate-error-message ()
@@ -1254,12 +1263,13 @@ See also `magit-untracked-files'."
                     ("all" 'all))
                   magit-status-show-untracked-files))
        (_(not (eq value 'no))))
-    (seq-keep (##and (eq (aref % 0) ??)
-                     (substring % 3))
-              (apply #'magit-git-items "status" "-z" "--porcelain"
-                     (format "--untracked-files=%s"
-                             (if (eq value 'all) "all" "normal"))
-                     "--" files))))
+    (let ((default-directory
+           (if files default-directory (or (magit-toplevel) default-directory))))
+      (apply #'magit-git-items "ls-files" "--full-name" "--others"
+             "--exclude-standard" "-z"
+             (and (not (eq value 'all))
+                  (list "--directory" "--no-empty-directory"))
+             "--" files))))
 
 (defun magit-ignored-files (&rest args)
   (magit-list-files "--others" "--ignored" "--exclude-standard" args))
