@@ -1310,33 +1310,40 @@ if you so desire."
 
 (defvar-local magit-inhibit-refresh-save nil)
 
+(defvar magit--save-repository-topdirs nil)
+
 (defvar magit-save-repository-buffers-predicate
   (lambda (topdir)
-    (let ((remote (file-remote-p default-directory))
-          (topdirs nil)
+    (let ((remote (file-remote-p topdir))
           ;; If the current file is modified and resides inside
           ;; a repository, and a let-binding is in effect, which
           ;; places us in another repository, then this binding
           ;; is needed to prevent that file from being saved.
           (default-directory default-directory))
       (and buffer-file-name
-           (setq default-directory (file-name-directory buffer-file-name))
-           ;; Check whether the repository still exists.
-           (file-exists-p default-directory)
            ;; Check whether refreshing is disabled.
            (not magit-inhibit-refresh-save)
            ;; Check whether the visited file is either on the
            ;; same remote as the repository, or both are on
-           ;; the local system.
+           ;; the local system (before any remote file-exists-p).
            (equal (file-remote-p buffer-file-name) remote)
+           (setq default-directory (file-name-directory buffer-file-name))
+           ;; Check whether the repository still exists.
+           (file-exists-p default-directory)
            ;; Delayed checks that are more expensive for remote
            ;; repositories, due to the required network access.
            ;;
            ;; Check whether the file is inside the repository.
-           (equal (or (cdr (assoc default-directory topdirs))
-                      (let ((top (magit-rev-parse-safe "--show-toplevel")))
-                        (push (cons default-directory top) topdirs)
-                        top))
+           (equal (if magit--save-repository-topdirs
+                      (let ((cached (gethash default-directory
+                                             magit--save-repository-topdirs
+                                             'miss)))
+                        (if (not (eq cached 'miss))
+                            cached
+                          (puthash default-directory
+                                   (magit-rev-parse-safe "--show-toplevel")
+                                   magit--save-repository-topdirs)))
+                    (magit-rev-parse-safe "--show-toplevel"))
                   topdir)
            ;; Check whether the file is actually writable.
            (file-writable-p buffer-file-name))))
@@ -1353,7 +1360,11 @@ is saved without asking, the user is asked about each modified
 buffer, which visits a file in the current repository.  Optional
 argument (the prefix) non-nil means save all with no questions."
   (interactive "P")
-  (when-let ((topdir (magit-rev-parse-safe "--show-toplevel")))
+  (when-let* ((_(cl-some (lambda (b)
+                           (and (buffer-file-name b)
+                                (buffer-modified-p b)))
+                         (buffer-list)))
+              (topdir (magit-rev-parse-safe "--show-toplevel")))
     (let ((save-some-buffers-action-alist
            `((?Y ,(##with-current-buffer %
                     (setq buffer-save-without-query t)
@@ -1365,6 +1376,7 @@ argument (the prefix) non-nil means save all with no questions."
              ,@save-some-buffers-action-alist))
           ;; Create a single wip commit for all saved files.
           (magit--wip-inhibit-autosave t)
+          (magit--save-repository-topdirs (make-hash-table :test #'equal))
           (saved nil))
       (unwind-protect
           (save-some-buffers
