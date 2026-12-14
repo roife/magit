@@ -760,6 +760,119 @@ non-nil, fall back to a single `git rev-parse' invocation."
 (put 'magit--status-last-untracked-mode 'permanent-local t)
 (defvar-local magit--status-last-log-hint nil)
 (put 'magit--status-last-log-hint 'permanent-local t)
+(defvar-local magit--status-persistent-cache nil
+  "Cross-refresh stat-validated cache for `magit-status-mode' buffers.")
+(put 'magit--status-persistent-cache 'permanent-local t)
+
+(defun magit-status--file-stat (path)
+  "Return (MTIME SIZE INODE) for PATH, or nil if PATH does not exist."
+  (when-let ((attr (file-attributes path 'integer)))
+    (list (file-attribute-modification-time attr)
+          (file-attribute-size attr)
+          (file-attribute-inode-number attr))))
+
+(defun magit-status--dir-tree-stamp (dir &optional max-entries max-dirs)
+  "Return a deterministic stat stamp for DIR and its entries, or nil if too large.
+MAX-ENTRIES (default 128) and MAX-DIRS (default 64) bound syscall cost."
+  (let ((limit-e (or max-entries 128))
+        (limit-d (or max-dirs 64))
+        (seen-e 0)
+        (seen-d 0)
+        (stack (list dir))
+        (acc nil)
+        (ok t))
+    (while (and stack ok)
+      (let* ((d (pop stack))
+             (dstat (magit-status--file-stat d)))
+        (setq seen-d (1+ seen-d))
+        (cond
+          ((> seen-d limit-d) (setq ok nil))
+          ((null dstat)
+           (push (list d nil) acc))
+          (t
+           (let ((entries (ignore-errors
+                            (directory-files-and-attributes d nil "\\`[^.]" t 'integer)))
+                 (sub-acc nil))
+             (if (null entries)
+                 (push (list d dstat nil) acc)
+               (dolist (ent entries)
+                 (when ok
+                   (setq seen-e (1+ seen-e))
+                   (if (> seen-e limit-e)
+                       (setq ok nil)
+                     (let* ((name (car ent))
+                            (attrs (cdr ent))
+                            (type (file-attribute-type attrs)))
+                       (if (eq type t)
+                           (push (expand-file-name name d) stack)
+                         (push (list name
+                                     (file-attribute-modification-time attrs)
+                                     (file-attribute-size attrs)
+                                     (file-attribute-inode-number attrs))
+                               sub-acc))))))
+               (when ok
+                 (push (list d dstat (sort sub-acc (lambda (a b)
+                                                     (string< (car a) (car b)))))
+                       acc))))))))
+    (and ok (nreverse acc))))
+
+(defun magit-status--config-stamp (gdir cfg-args)
+  "Return a stat stamp covering local/global/system git config files, or nil."
+  (when (and gdir
+             (not (file-remote-p gdir))
+             (not (getenv "GIT_CONFIG"))
+             (not (getenv "GIT_CONFIG_GLOBAL"))
+             (not (getenv "GIT_CONFIG_SYSTEM"))
+             (not (getenv "GIT_CONFIG_PARAMETERS"))
+             (not (getenv "GIT_CONFIG_COUNT"))
+             (not (getenv "GIT_CONFIG_NOSYSTEM")))
+    (let* ((xdg (getenv "XDG_CONFIG_HOME"))
+           (xdg-cfg (expand-file-name
+                     "git/config"
+                     (if (and xdg (> (length xdg) 0)) xdg "~/.config"))))
+      (list cfg-args
+            (magit-status--file-stat (expand-file-name "config" gdir))
+            (magit-status--file-stat (expand-file-name "~/.gitconfig"))
+            (magit-status--file-stat xdg-cfg)
+            (magit-status--file-stat "/etc/gitconfig")))))
+
+(defun magit-status--config-cacheable-p (out)
+  "Return non-nil if `git config --list' output OUT has no dynamic includes."
+  (let ((case-fold-search t))
+    (not (string-match-p
+          "\\(?:^\\|\0\\|\n\\)\\(?:include\\.\\|includeif\\.\\|extensions\\.worktreeconfig\\)"
+          out))))
+
+(defun magit-status--read-head-oid (gdir)
+  "Resolve HEAD object ID from GDIR in pure Elisp, or nil if packed/unavailable."
+  (when (and gdir (not (file-remote-p gdir)))
+    (ignore-errors
+      (let ((head-str
+             (with-temp-buffer
+               (insert-file-contents (expand-file-name "HEAD" gdir) nil 0 256)
+               (string-trim (buffer-string)))))
+        (cond
+          ((string-match-p "\\`[0-9a-f]\\{40,64\\}\\'" head-str)
+           head-str)
+          ((string-prefix-p "ref: " head-str)
+           (let* ((ref (substring head-str 5))
+                  (loose (expand-file-name ref gdir)))
+             (if (file-regular-p loose)
+                 (let ((oid (with-temp-buffer
+                              (insert-file-contents loose nil 0 128)
+                              (string-trim (buffer-string)))))
+                   (and (string-match-p "\\`[0-9a-f]\\{40,64\\}\\'" oid) oid))
+               ;; Check packed-refs only when small (< 64KB)
+               (let* ((packed (expand-file-name "packed-refs" gdir))
+                      (attr (file-attributes packed 'integer)))
+                 (when (and attr (< (file-attribute-size attr) 65536))
+                   (with-temp-buffer
+                     (insert-file-contents packed)
+                     (when (re-search-forward
+                            (concat "^\\([0-9a-f]\\{40,64\\}\\) "
+                                    (regexp-quote ref) "$")
+                            nil t)
+                       (match-string 1)))))))))))))
 
 (defun magit-status--prefetch-log-specs (has-oid upstream ahead-state behind-pos)
   "Build parallel prefetch specs for status header and log sections.
@@ -889,157 +1002,415 @@ Return non-nil if OUT matches OID (and UPSTREAM when WANT-UP is non-nil)."
              (push (list (cons 'git-insert args) args gargs) specs))))))
     specs))
 
-(defun magit-status--prefetch-all ()
-  "Prefetch independent read-only Git queries in parallel waves.
-In lazy-diff mode, when a prior refresh hint is available,
-speculatively include read-only `git log' queries in Wave 1 and
-validate them against the fresh porcelain-v2 snapshot before
-caching, eliminating Wave 2 altogether when no files are
-expanded.  File diffs always stay in Wave 2 after `git status'
-finishes refreshing the index (in eager mode, `git log' runs in
-Wave 2 alongside diffs with zero added Wave 1 contention)."
+(defun magit-status--prefetch-plan-wave1 ()
+  "Build Wave 1 prefetch plan using stat-validated cross-refresh caches.
+Return nil if parallel prefetch cannot be used for the current buffer."
   (let* ((info magit--status-repo-info)
+         (top  (nth 1 info))
          (gdir (nth 2 info))
-         (bare (nth 3 info))
-         (ign-sub (seq-find (##string-prefix-p "--ignore-submodules=" %)
-                            magit-buffer-diff-args))
-         (u-guess (or (and (local-variable-p 'magit-status-show-untracked-files)
-                           (cond ((or (null magit-status-show-untracked-files)
-                                      (eq magit-status-show-untracked-files 'no))
-                                  'no)
-                                 ((eq magit-status-show-untracked-files 'all) 'all)
-                                 (t 'normal)))
-                      magit--status-last-untracked-mode
-                      (cond ((or (null magit-status-show-untracked-files)
-                                 (eq magit-status-show-untracked-files 'no))
-                             'no)
-                            ((eq magit-status-show-untracked-files 'all) 'all)
-                            (t 'normal))))
-         (cfg-args (if (magit-git-version>= "2.26")
-                       '("config" "--list" "--show-scope" "-z")
-                     '("config" "--list" "-z")))
-         (status-args (magit-status--porcelain-v2-args u-guess ign-sub t))
-         (want-tags-hdr (memq 'magit-insert-tags-header magit-status-headers-hook))
-         (want-stash (and (memq 'magit-insert-stashes magit-status-sections-hook)
-                          gdir
-                          (or (file-exists-p (expand-file-name "refs/stash" gdir))
-                              (file-exists-p (expand-file-name "packed-refs" gdir)))))
-         (stash-args '("reflog" "--format=%gd%x00%aN%x00%at%x00%gs" "refs/stash"))
-         (tags-args '("for-each-ref" "--format=%(refname:short)" "refs/tags"))
-         (last-hint magit--status-last-log-hint)
-         (spec-log-specs
-          (and last-hint
-               (magit-diff--use-lazy-file-diffs-p)
-               (apply #'magit-status--prefetch-log-specs last-hint)))
-         (wave1-specs
-          (nconc
-           (delq nil
-                 (list (list 'config cfg-args)
-                       (list 'status status-args)
-                       (and want-tags-hdr
-                            (list 'desc-cur '("describe" "--long" "--tags")))
-                       (and want-tags-hdr
-                            (list 'desc-next '("describe" "--contains" "HEAD")))
-                       (and want-stash
-                            (list 'stash stash-args))
-                       (list 'tags tags-args)))
-           spec-log-specs))
-         (wave1 (and (not bare) (magit--run-git-parallel wave1-specs)))
+         (bare (nth 3 info)))
+    (when (and info gdir (not bare)
+               (not (file-remote-p default-directory))
+               (not magit-git-debug)
+               (not magit-process-record-invocations))
+      ;; Reset persistent cache if gitdir changed.
+      (unless (equal (plist-get magit--status-persistent-cache :gitdir) gdir)
+        (setq magit--status-persistent-cache (list :gitdir gdir)))
+      (let* ((pcache magit--status-persistent-cache)
+             (reftable-p (file-directory-p (expand-file-name "reftable" gdir)))
+             (ign-sub (seq-find (##string-prefix-p "--ignore-submodules=" %)
+                                magit-buffer-diff-args))
+             (cfg-args (if (magit-git-version>= "2.26")
+                           '("config" "--list" "--show-scope" "-z")
+                         '("config" "--list" "-z")))
+             (cfg-stamp (and (not (plist-get pcache :config-unusable))
+                             (magit-status--config-stamp gdir cfg-args)))
+             (cfg-hit (and cfg-stamp
+                           (equal cfg-stamp (plist-get pcache :config-stamp))
+                           (plist-get pcache :config-val)))
+             (u-guess (or (and (local-variable-p 'magit-status-show-untracked-files)
+                               (cond ((or (null magit-status-show-untracked-files)
+                                          (eq magit-status-show-untracked-files 'no))
+                                      'no)
+                                     ((eq magit-status-show-untracked-files 'all) 'all)
+                                     (t 'normal)))
+                          magit--status-last-untracked-mode
+                          (cond ((or (null magit-status-show-untracked-files)
+                                     (eq magit-status-show-untracked-files 'no))
+                                 'no)
+                                ((eq magit-status-show-untracked-files 'all) 'all)
+                                (t 'normal))))
+             (status-args (magit-status--porcelain-v2-args u-guess ign-sub t))
+             (want-tags-hdr (memq 'magit-insert-tags-header magit-status-headers-hook))
+             (want-stash (and (memq 'magit-insert-stashes magit-status-sections-hook)
+                              (or (file-exists-p (expand-file-name "refs/stash" gdir))
+                                  (file-exists-p (expand-file-name "packed-refs" gdir)))))
+             (stash-args '("reflog" "--format=%gd%x00%aN%x00%at%x00%gs" "refs/stash"))
+             (tags-args '("for-each-ref" "--format=%(refname:short)" "refs/tags"))
+             (packed-stat (and (not reftable-p)
+                               (magit-status--file-stat
+                                (expand-file-name "packed-refs" gdir))))
+             ;; Stash stat check
+             (stash-stamp
+              (and want-stash (not reftable-p)
+                   (list stash-args
+                         (magit-status--file-stat (expand-file-name "logs/refs/stash" gdir))
+                         (magit-status--file-stat (expand-file-name "refs/stash" gdir))
+                         packed-stat)))
+             (stash-hit (and stash-stamp
+                             (equal stash-stamp (plist-get pcache :stash-stamp))
+                             (plist-get pcache :stash-val)))
+             ;; Tags stat check
+             (tags-dir-stamp
+              (and (not reftable-p)
+                   (magit-status--dir-tree-stamp (expand-file-name "refs/tags" gdir))))
+             (tags-stamp (and tags-dir-stamp (list tags-dir-stamp packed-stat)))
+             (tags-hit (and tags-stamp
+                            (equal tags-stamp (plist-get pcache :tags-stamp))
+                            (plist-get pcache :tags-val)))
+             ;; HEAD oid + Describe stat check
+             (head-oid (and (not reftable-p) (magit-status--read-head-oid gdir)))
+             (desc-stamp (and want-tags-hdr head-oid tags-stamp
+                              (list head-oid tags-stamp)))
+             (desc-hit (and desc-stamp
+                            (equal desc-stamp (plist-get pcache :desc-stamp))
+                            (plist-member pcache :desc-cur)))
+             ;; Logs stat check (validates all refs + .mailmap + args/hooks)
+             (heads-stamp (and head-oid tags-stamp
+                               (magit-status--dir-tree-stamp
+                                (expand-file-name "refs/heads" gdir))))
+             (remotes-stamp (and heads-stamp
+                                 (magit-status--dir-tree-stamp
+                                  (expand-file-name "refs/remotes" gdir))))
+             (logs-stamp
+              (and remotes-stamp
+                   (list head-oid heads-stamp remotes-stamp tags-stamp
+                         (and top (magit-status--file-stat
+                                   (expand-file-name ".mailmap" top)))
+                         magit-buffer-log-args
+                         magit-log-section-commit-count
+                         magit-status-headers-hook
+                         magit-status-sections-hook)))
+             (logs-hit (and logs-stamp
+                            (equal logs-stamp (plist-get pcache :logs-stamp))
+                            (plist-get pcache :logs-v2-sig)))
+             (last-hint magit--status-last-log-hint)
+             (spec-log-specs
+              (and (not logs-hit)
+                   last-hint
+                   (magit-diff--use-lazy-file-diffs-p)
+                   (apply #'magit-status--prefetch-log-specs last-hint)))
+             (wave1-specs
+              (nconc
+               (delq nil
+                     (list (and (not cfg-hit) (list 'config cfg-args))
+                           (list 'status status-args)
+                           (and want-tags-hdr (not desc-hit)
+                                (list 'desc-cur '("describe" "--long" "--tags")))
+                           (and want-tags-hdr (not desc-hit)
+                                (list 'desc-next '("describe" "--contains" "HEAD")))
+                           (and want-stash (not stash-hit)
+                                (list 'stash stash-args))
+                           (and (not tags-hit)
+                                (list 'tags tags-args))))
+               spec-log-specs)))
+        (list :gdir gdir
+              :ign-sub ign-sub
+              :u-guess u-guess
+              :cfg-args cfg-args
+              :cfg-stamp cfg-stamp
+              :cfg-hit cfg-hit
+              :want-tags-hdr want-tags-hdr
+              :want-stash want-stash
+              :stash-args stash-args
+              :stash-stamp stash-stamp
+              :stash-hit stash-hit
+              :tags-args tags-args
+              :tags-stamp tags-stamp
+              :tags-hit tags-hit
+              :head-oid head-oid
+              :desc-stamp desc-stamp
+              :desc-hit desc-hit
+              :logs-stamp logs-stamp
+              :logs-hit logs-hit
+              :last-hint last-hint
+              :wave1-specs wave1-specs)))))
+
+(defun magit-status--prefetch-finish-wave1 (plan wave1)
+  "Apply WAVE1 results (and persistent cache hits) from PLAN into refresh cache.
+Return (V2 . WAVE2-SPECS) where WAVE2-SPECS are any remaining queries to run."
+  (let* ((pcache magit--status-persistent-cache)
+         (ign-sub (plist-get plan :ign-sub))
+         (u-guess (plist-get plan :u-guess))
+         (cfg-args (plist-get plan :cfg-args))
+         (cfg-stamp (plist-get plan :cfg-stamp))
+         (cfg-hit (plist-get plan :cfg-hit))
+         (want-tags-hdr (plist-get plan :want-tags-hdr))
+         (want-stash (plist-get plan :want-stash))
+         (stash-args (plist-get plan :stash-args))
+         (stash-stamp (plist-get plan :stash-stamp))
+         (stash-hit (plist-get plan :stash-hit))
+         (tags-args (plist-get plan :tags-args))
+         (tags-stamp (plist-get plan :tags-stamp))
+         (tags-hit (plist-get plan :tags-hit))
+         (head-oid (plist-get plan :head-oid))
+         (desc-stamp (plist-get plan :desc-stamp))
+         (desc-hit (plist-get plan :desc-hit))
+         (logs-stamp (plist-get plan :logs-stamp))
+         (logs-hit (plist-get plan :logs-hit))
+         (last-hint (plist-get plan :last-hint))
          (spec-results nil)
+         (desc-cur-val nil) (desc-cur-set nil)
+         (desc-next-val nil) (desc-next-set nil)
          (v2 nil))
-    ;; Process Wave 1 results
+    ;; Seed pre-validated Wave 1 persistent hits
+    (when cfg-hit
+      (magit--refresh-cache-put
+       (list default-directory 'magit-git-insert cfg-args) cfg-hit))
+    (when tags-hit
+      (magit--refresh-cache-put
+       (list default-directory 'magit-git-insert tags-args) tags-hit))
+    ;; Process Wave 1 subprocess results
     (pcase-dolist (`(,key ,exit . ,out) wave1)
       (pcase key
         ('config
          (when (zerop exit)
-           (magit--refresh-cache-put
-            (list default-directory 'magit-git-insert cfg-args)
-            (cons exit out))))
+           (let ((val (cons exit out)))
+             (magit--refresh-cache-put
+              (list default-directory 'magit-git-insert cfg-args) val)
+             (if (magit-status--config-cacheable-p out)
+                 (when cfg-stamp
+                   (setq pcache (plist-put pcache :config-stamp cfg-stamp))
+                   (setq pcache (plist-put pcache :config-val val)))
+               (setq pcache (plist-put pcache :config-unusable t))))))
         ('status
          (when (zerop exit)
            (setq v2 (magit-status--parse-porcelain-v2 out u-guess ign-sub))
            (magit-status--seed-porcelain-v2 v2)))
         ('desc-cur
-         (magit--refresh-cache-put
-          (list default-directory 'magit-git-str '("describe" "--long" "--tags"))
-          (and (zerop exit) (> (length out) 0)
-               (substring out 0 (string-search "\n" out)))))
+         (let ((val (and (zerop exit) (> (length out) 0)
+                         (substring out 0 (string-search "\n" out)))))
+           (setq desc-cur-val val desc-cur-set t)
+           (magit--refresh-cache-put
+            (list default-directory 'magit-git-str '("describe" "--long" "--tags"))
+            val)))
         ('desc-next
-         (magit--refresh-cache-put
-          (list default-directory 'magit-git-str '("describe" "--contains" "HEAD"))
-          (and (zerop exit) (> (length out) 0)
-               (substring out 0 (string-search "\n" out)))))
+         (let ((val (and (zerop exit) (> (length out) 0)
+                         (substring out 0 (string-search "\n" out)))))
+           (setq desc-next-val val desc-next-set t)
+           (magit--refresh-cache-put
+            (list default-directory 'magit-git-str '("describe" "--contains" "HEAD"))
+            val)))
         ('stash
          (when (zerop exit)
-           (magit--refresh-cache-put
-            (list default-directory 'magit-git-insert stash-args)
-            (cons exit out))))
+           (let ((val (cons exit out)))
+             (magit--refresh-cache-put
+              (list default-directory 'magit-git-insert stash-args) val)
+             (when stash-stamp
+               (setq pcache (plist-put pcache :stash-stamp stash-stamp))
+               (setq pcache (plist-put pcache :stash-val val))))))
         ('tags
          (when (zerop exit)
-           (magit--refresh-cache-put
-            (list default-directory 'magit-git-insert tags-args)
-            (cons exit out))))
+           (let ((val (cons exit out)))
+             (magit--refresh-cache-put
+              (list default-directory 'magit-git-insert tags-args) val)
+             (when tags-stamp
+               (setq pcache (plist-put pcache :tags-stamp tags-stamp))
+               (setq pcache (plist-put pcache :tags-val val))))))
         ((pred consp)
          (push (cons key (cons exit out)) spec-results))))
     ;; Remember actual untracked mode from config for future refreshes
     (setq magit--status-last-untracked-mode (magit-status--untracked-mode))
-    ;; Validate speculative log results and build Wave 2 (missing logs + diffs)
-    (if (not v2)
-        (setq magit--status-last-log-hint nil)
-      (let* ((oid (plist-get v2 :oid))
-             (upstream (plist-get v2 :upstream))
-             (ahead (plist-get v2 :ahead))
-             (behind (plist-get v2 :behind))
-             (ahead-state (cond ((and (integerp ahead) (> ahead 0)) 'pos)
-                                ((eql ahead 0) 'zero)))
-             (behind-pos (and (integerp behind) (> behind 0)))
-             (want-up (and upstream
-                           (memq 'magit-insert-upstream-branch-header
-                                 magit-status-headers-hook)))
-             (actual-log-specs
-              (magit-status--prefetch-log-specs
-               (and oid t) upstream ahead-state behind-pos))
-             (wave2-specs (magit-status--prefetch-file-diff-specs v2))
-             (spec-stale (not (and last-hint
-                                   (equal upstream (nth 1 last-hint))))))
-        ;; Update hint for the next refresh
-        (setq magit--status-last-log-hint
-              (list (and oid t) upstream ahead-state behind-pos))
-        ;; Validate speculative hdr-log first (also detects mid-flight HEAD races)
-        (let ((hdr-spec (seq-find (##eq (caar %) 'hdr-log) actual-log-specs)))
-          (when hdr-spec
-            (let ((res (and (not spec-stale)
-                            (cdr (assoc (car hdr-spec) spec-results)))))
-              (if (and res (zerop (car res)))
-                  (unless (magit-status--seed-hdr-log
-                           (cdr res) oid upstream want-up)
-                    ;; HEAD or upstream moved mid-flight; reject all speculative logs
-                    (setq spec-stale t)
-                    (push hdr-spec wave2-specs))
-                (push hdr-spec wave2-specs)))))
-        ;; Validate speculative git-insert log specs
-        (dolist (spec actual-log-specs)
-          (unless (eq (caar spec) 'hdr-log)
-            (let ((res (and (not spec-stale)
-                            (cdr (assoc (car spec) spec-results)))))
-              (if (and res (zerop (car res)))
-                  (magit--refresh-cache-put
-                   (list default-directory 'magit-git-insert (cdar spec))
-                   res)
-                (push spec wave2-specs)))))
-        ;; Execute Wave 2 in parallel (only when diffs or missed logs remain)
-        (when wave2-specs
-          (pcase-dolist (`(,key ,exit . ,out)
-                         (magit--run-git-parallel wave2-specs))
-            (cond
-              ((and (consp key) (eq (car key) 'hdr-log))
-               (when (zerop exit)
-                 (magit-status--seed-hdr-log out oid upstream want-up)))
-              ((and (consp key) (eq (car key) 'git-insert) (zerop exit))
-               (magit--refresh-cache-put
-                (list default-directory 'magit-git-insert (cdr key))
-                (cons exit out))))))))
-    v2))
+    ;; Validate cross-refresh hits & speculative logs against fresh v2
+    (let ((wave2-specs nil))
+      (if (not v2)
+          (setq magit--status-last-log-hint nil)
+        (let* ((oid (plist-get v2 :oid))
+               (upstream (plist-get v2 :upstream))
+               (ahead (plist-get v2 :ahead))
+               (behind (plist-get v2 :behind))
+               (stash-count (plist-get v2 :stash-count))
+               (ahead-state (cond ((and (integerp ahead) (> ahead 0)) 'pos)
+                                  ((eql ahead 0) 'zero)))
+               (behind-pos (and (integerp behind) (> behind 0)))
+               (want-up (and upstream
+                             (memq 'magit-insert-upstream-branch-header
+                                   magit-status-headers-hook)))
+               (actual-log-specs
+                (magit-status--prefetch-log-specs
+                 (and oid t) upstream ahead-state behind-pos))
+               (v2-sig (list oid upstream ahead behind)))
+          (setq wave2-specs (magit-status--prefetch-file-diff-specs v2))
+          (setq magit--status-last-log-hint
+                (list (and oid t) upstream ahead-state behind-pos))
+          ;; Validate / store stash cache against fresh v2 :stash-count
+          (cond
+            (stash-hit
+             (if (eql stash-count (plist-get pcache :stash-count))
+                 (magit--refresh-cache-put
+                  (list default-directory 'magit-git-insert stash-args)
+                  stash-hit)
+               (push (list 'stash stash-args) wave2-specs)))
+            ((and want-stash stash-stamp (plist-get pcache :stash-val))
+             (setq pcache (plist-put pcache :stash-count stash-count))))
+          ;; Validate / store describe cache against fresh v2 :oid
+          (cond
+            (desc-hit
+             (if (equal oid head-oid)
+                 (progn
+                   (magit--refresh-cache-put
+                    (list default-directory 'magit-git-str
+                          '("describe" "--long" "--tags"))
+                    (plist-get pcache :desc-cur))
+                   (magit--refresh-cache-put
+                    (list default-directory 'magit-git-str
+                          '("describe" "--contains" "HEAD"))
+                    (plist-get pcache :desc-next)))
+               (push (list 'desc-cur '("describe" "--long" "--tags")) wave2-specs)
+               (push (list 'desc-next '("describe" "--contains" "HEAD")) wave2-specs)))
+            ((and want-tags-hdr desc-stamp desc-cur-set desc-next-set
+                  (equal oid head-oid))
+             (setq pcache (plist-put pcache :desc-stamp desc-stamp))
+             (setq pcache (plist-put pcache :desc-cur desc-cur-val))
+             (setq pcache (plist-put pcache :desc-next desc-next-val))))
+          ;; Validate persistent logs hit OR speculative Wave 1 logs
+          (if (and logs-hit (equal v2-sig logs-hit))
+              (progn
+                (when-let ((hdr-spec (seq-find (##eq (caar %) 'hdr-log)
+                                               actual-log-specs)))
+                  (let ((hdr-out (plist-get pcache :logs-hdr)))
+                    (unless (and hdr-out
+                                 (magit-status--seed-hdr-log
+                                  hdr-out oid upstream want-up))
+                      (push hdr-spec wave2-specs))))
+                (let ((cached-inserts (plist-get pcache :logs-inserts)))
+                  (dolist (spec actual-log-specs)
+                    (unless (eq (caar spec) 'hdr-log)
+                      (if-let ((entry (assoc (cdar spec) cached-inserts)))
+                          (magit--refresh-cache-put
+                           (list default-directory 'magit-git-insert (cdar spec))
+                           (cdr entry))
+                        (push spec wave2-specs))))))
+            ;; Persistent logs missed: validate Wave 1 speculative log results
+            (let ((spec-stale (not (and last-hint
+                                        (equal upstream (nth 1 last-hint)))))
+                  (new-hdr nil)
+                  (new-inserts nil)
+                  (all-logs-ok t))
+              (let ((hdr-spec (seq-find (##eq (caar %) 'hdr-log) actual-log-specs)))
+                (when hdr-spec
+                  (let ((res (and (not spec-stale)
+                                  (cdr (assoc (car hdr-spec) spec-results)))))
+                    (if (and res (zerop (car res))
+                             (magit-status--seed-hdr-log
+                              (cdr res) oid upstream want-up))
+                        (setq new-hdr (cdr res))
+                      (setq spec-stale t
+                            all-logs-ok nil)
+                      (push hdr-spec wave2-specs)))))
+              (dolist (spec actual-log-specs)
+                (unless (eq (caar spec) 'hdr-log)
+                  (let ((res (and (not spec-stale)
+                                  (cdr (assoc (car spec) spec-results)))))
+                    (if (and res (zerop (car res)))
+                        (progn
+                          (magit--refresh-cache-put
+                           (list default-directory 'magit-git-insert (cdar spec))
+                           res)
+                          (push (cons (cdar spec) res) new-inserts))
+                      (setq all-logs-ok nil)
+                      (push spec wave2-specs)))))
+              (plist-put plan :w1-hdr new-hdr)
+              (plist-put plan :w1-log-inserts new-inserts)
+              (when (and all-logs-ok logs-stamp (equal oid head-oid))
+                (setq pcache (plist-put pcache :logs-stamp logs-stamp))
+                (setq pcache (plist-put pcache :logs-v2-sig v2-sig))
+                (setq pcache (plist-put pcache :logs-hdr new-hdr))
+                (setq pcache (plist-put pcache :logs-inserts new-inserts)))))))
+      (setq magit--status-persistent-cache pcache)
+      (cons v2 wave2-specs))))
+
+(defun magit-status--prefetch-finish-wave2 (plan v2 wave2)
+  "Apply WAVE2 results from PLAN and V2 into refresh and persistent caches."
+  (let* ((pcache magit--status-persistent-cache)
+         (oid (plist-get v2 :oid))
+         (upstream (plist-get v2 :upstream))
+         (ahead (plist-get v2 :ahead))
+         (behind (plist-get v2 :behind))
+         (stash-count (plist-get v2 :stash-count))
+         (want-up (and upstream
+                       (memq 'magit-insert-upstream-branch-header
+                             magit-status-headers-hook)))
+         (stash-args (plist-get plan :stash-args))
+         (stash-stamp (plist-get plan :stash-stamp))
+         (logs-stamp (plist-get plan :logs-stamp))
+         (head-oid (plist-get plan :head-oid))
+         (new-hdr (plist-get plan :w1-hdr))
+         (new-log-inserts (copy-sequence (plist-get plan :w1-log-inserts)))
+         (saw-log nil)
+         (log-failed nil))
+    (pcase-dolist (`(,key ,exit . ,out) wave2)
+      (cond
+        ((eq key 'stash)
+         (when (zerop exit)
+           (let ((val (cons exit out)))
+             (magit--refresh-cache-put
+              (list default-directory 'magit-git-insert stash-args) val)
+             (when stash-stamp
+               (setq pcache (plist-put pcache :stash-stamp stash-stamp))
+               (setq pcache (plist-put pcache :stash-count stash-count))
+               (setq pcache (plist-put pcache :stash-val val))))))
+        ((eq key 'desc-cur)
+         (magit--refresh-cache-put
+          (list default-directory 'magit-git-str '("describe" "--long" "--tags"))
+          (and (zerop exit) (> (length out) 0)
+               (substring out 0 (string-search "\n" out)))))
+        ((eq key 'desc-next)
+         (magit--refresh-cache-put
+          (list default-directory 'magit-git-str '("describe" "--contains" "HEAD"))
+          (and (zerop exit) (> (length out) 0)
+               (substring out 0 (string-search "\n" out)))))
+        ((and (consp key) (eq (car key) 'hdr-log))
+         (setq saw-log t)
+         (if (and (zerop exit)
+                  (magit-status--seed-hdr-log out oid upstream want-up))
+             (setq new-hdr out)
+           (setq log-failed t)))
+        ((and (consp key) (eq (car key) 'git-insert))
+         (let ((args (cdr key)))
+           (if (zerop exit)
+               (let ((val (cons exit out)))
+                 (magit--refresh-cache-put
+                  (list default-directory 'magit-git-insert args) val)
+                 (when (equal (car args) "log")
+                   (setq saw-log t)
+                   (push (cons args val) new-log-inserts)))
+             (when (equal (car args) "log")
+               (setq log-failed t)))))))
+    ;; Populate persistent logs cache after a cold/invalidated Wave 2 log fetch
+    (when (and saw-log (not log-failed) logs-stamp (equal oid head-oid))
+      (setq pcache (plist-put pcache :logs-stamp logs-stamp))
+      (setq pcache (plist-put pcache :logs-v2-sig (list oid upstream ahead behind)))
+      (setq pcache (plist-put pcache :logs-hdr new-hdr))
+      (setq pcache (plist-put pcache :logs-inserts new-log-inserts)))
+    (setq magit--status-persistent-cache pcache)))
+
+(defun magit-status--prefetch-all ()
+  "Prefetch independent read-only Git queries in parallel waves.
+Reuses stat-validated cross-refresh caches for config, tags,
+describe, stash, and log queries when the underlying `.git'
+metadata and refs have not changed, reducing steady-state
+refreshes to a single `git status --porcelain=v2' invocation."
+  (when-let ((plan (magit-status--prefetch-plan-wave1)))
+    (let* ((w1-specs (plist-get plan :wave1-specs))
+           (w1-res (and w1-specs (magit--run-git-parallel w1-specs)))
+           (after1 (magit-status--prefetch-finish-wave1 plan w1-res))
+           (v2 (car after1))
+           (w2-specs (cdr after1)))
+      (when (and v2 w2-specs)
+        (magit-status--prefetch-finish-wave2
+         plan v2 (magit--run-git-parallel w2-specs)))
+      v2)))
 
 (defun magit-status-refresh-buffer ()
   (magit-status--seed-repo-info)
