@@ -221,15 +221,33 @@ the now stale refspecs.  Other stale branches are not removed."
             (pcase-dolist (`(,refspec . ,refs) stale)
               (magit-call-git "config" "--unset" variable
                               (regexp-quote refspec))
-              (magit--log-action
-               (lambda (refs)
-                 (format "Deleting %d branches" (length refs)))
-               (lambda (ref)
-                 (format "Deleting branch %s (was %s)" ref
-                         (magit-rev-parse "--short" ref)))
-               refs)
-              (dolist (ref refs)
-                (magit-call-git "update-ref" "-d" ref)))
+              (let ((short-oids
+                     (when (length> refs 1)
+                       (let ((ht (make-hash-table :test #'equal)))
+                         (dolist (line (magit-git-lines
+                                        "for-each-ref"
+                                        "--format=%(refname)%00%(objectname:short)"
+                                        refs))
+                           (when-let ((sep (string-search "\0" line)))
+                             (puthash (substring line 0 sep)
+                                      (substring line (1+ sep))
+                                      ht)))
+                         ht))))
+                (magit--log-action
+                 (lambda (refs)
+                   (format "Deleting %d branches" (length refs)))
+                 (lambda (ref)
+                   (format "Deleting branch %s (was %s)" ref
+                           (or (and short-oids (gethash ref short-oids))
+                               (magit-rev-parse "--short" ref))))
+                 refs))
+              (if (length> refs 1)
+                  (with-temp-buffer
+                    (dolist (ref refs)
+                      (insert "delete " ref "\n"))
+                    (magit-run-git-with-input "update-ref" "--stdin"))
+                (dolist (ref refs)
+                  (magit-call-git "update-ref" "-d" ref))))
           (user-error "Abort")))
       (magit-refresh))))
 

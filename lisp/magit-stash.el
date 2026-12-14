@@ -634,13 +634,19 @@ See also info node `(magit)Section Movement'."
     (magit-buffer-diff-files files)))
 
 (defun magit-stash-refresh-buffer ()
-  (magit-set-header-line-format
-   (concat (capitalize magit-buffer-revision) " "
-           (propertize (magit-rev-format "%s" magit-buffer-revision)
-                       'font-lock-face
-                       (list :weight 'normal :foreground
-                             (face-attribute 'default :foreground)))))
-  (setq magit-buffer-revision-oid (magit-commit-oid magit-buffer-revision))
+  (let* ((info (magit-rev-format "%H%x00%s" magit-buffer-revision))
+         (sep  (and info (string-search "\0" info)))
+         (oid  (if sep (substring info 0 sep)
+                 (magit-commit-oid magit-buffer-revision)))
+         (subj (if sep (substring info (1+ sep))
+                 (or (magit-rev-format "%s" magit-buffer-revision) ""))))
+    (magit-set-header-line-format
+     (concat (capitalize magit-buffer-revision) " "
+             (propertize subj
+                         'font-lock-face
+                         (list :weight 'normal :foreground
+                               (face-attribute 'default :foreground)))))
+    (setq magit-buffer-revision-oid oid))
   (magit-insert-section (stash)
     (magit-run-section-hook 'magit-stash-sections-hook)))
 

@@ -1430,11 +1430,37 @@ Do not add this to a hook variable."
   (when (eq style 'cherry)
     (reverse-region (point-min) (point-max)))
   (let ((magit-log-count 0)
-        (abbrev-cell (list nil)))
+        (abbrev-cell (list nil))
+        (cherry-margin
+         (when (and (eq style 'cherry)
+                    (magit--right-margin-active))
+           (let (hashes)
+             (save-excursion
+               (while (re-search-forward magit-log-cherry-re nil t)
+                 (push (match-string-no-properties 1) hashes)))
+             (when hashes
+               (let ((ht (make-hash-table :test #'equal
+                                          :size (length hashes)))
+                     (abbrev-arg (seq-find (##string-prefix-p "--abbrev" %)
+                                           args))
+                     (rest (nreverse hashes)))
+                 (while rest
+                   (let ((chunk (seq-take rest 500)))
+                     (setq rest (nthcdr 500 rest))
+                     (dolist (line (magit-git-lines
+                                    "log" "--no-walk=unsorted" abbrev-arg
+                                    "--format=%h%x00%H%x00%aN%x00%ct"
+                                    chunk))
+                       (pcase (split-string line "\0")
+                         (`(,short ,full ,author ,date)
+                          (let ((val (list author date)))
+                            (puthash short val ht)
+                            (puthash full val ht)))))))
+                 ht))))))
     (when (looking-at "^\\.\\.\\.")
       (magit-delete-line))
     (magit-wash-sequence (apply-partially #'magit-log-wash-rev style
-                                          abbrev-cell))
+                                          abbrev-cell cherry-margin))
     (if (derived-mode-p 'magit-log-mode 'magit-reflog-mode)
         (when (eq magit-log-count (magit-log-get-commit-limit))
           (magit-insert-section (longer)
@@ -1449,7 +1475,7 @@ Do not add this to a hook variable."
              'mouse-face 'magit-section-highlight)))
       (insert ?\n))))
 
-(cl-defun magit-log-wash-rev (style abbrev)
+(cl-defun magit-log-wash-rev (style abbrev &optional cherry-margin)
   (when (derived-mode-p 'magit-log-mode 'magit-reflog-mode)
     (incf magit-log-count))
   (looking-at (pcase style
@@ -1557,7 +1583,8 @@ Do not add this to a hook variable."
       (when (and (eq style 'cherry)
                  (magit--right-margin-active))
         (apply #'magit-log-format-margin hash
-               (split-string (magit-rev-format "%aN%x00%ct" hash) "\0")))
+               (or (and cherry-margin (gethash hash cherry-margin))
+                   (split-string (magit-rev-format "%aN%x00%ct" hash) "\0"))))
       (when (and graph
                  (not (eobp))
                  (not (looking-at non-graph-re)))

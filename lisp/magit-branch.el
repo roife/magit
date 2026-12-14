@@ -465,22 +465,23 @@ that avoids a round-trip."
        (magit-refresh)))))
 
 (defun magit-branch-read-args (prompt &optional default-start)
-  (cond-let
-    ((not magit-branch-read-upstream-first)
-     (let ((name (magit-branch--read-name (concat prompt " named"))))
-       (list name (magit-read-starting-point prompt name default-start))))
-    [[start (magit-read-starting-point prompt nil default-start)]]
-    ((magit-rev-verify start)
-     (list (magit-branch--read-name
-            (if magit-completing-read--silent-default
-                (format "%s (starting at `%s')" prompt start)
-              "Name for new branch")
-            start)
-           start))
-    [[name start]]
-    ((eq magit-branch-read-upstream-first 'fallback)
-     (list name (magit-read-starting-point prompt name default-start)))
-    ((user-error "Not a valid starting-point: %s" name))))
+  (let ((magit--refresh-cache (or magit--refresh-cache (list (cons 0 0)))))
+    (cond-let
+      ((not magit-branch-read-upstream-first)
+       (let ((name (magit-branch--read-name (concat prompt " named"))))
+         (list name (magit-read-starting-point prompt name default-start))))
+      [[start (magit-read-starting-point prompt nil default-start)]]
+      ((magit-rev-verify start)
+       (list (magit-branch--read-name
+              (if magit-completing-read--silent-default
+                  (format "%s (starting at `%s')" prompt start)
+                "Name for new branch")
+              start)
+             start))
+      [[name start]]
+      ((eq magit-branch-read-upstream-first 'fallback)
+       (list name (magit-read-starting-point prompt name default-start)))
+      ((user-error "Not a valid starting-point: %s" name)))))
 
 (defun magit-branch--read-name (prompt &optional start-point)
   (let ((taken (magit-list-local-branch-names))
@@ -661,7 +662,8 @@ prompt is confusing."
   ;; `magit-branch-rename'; but it turns out everyone wants to squeeze
   ;; a bit of extra functionality into this one, including myself.
   (interactive
-    (let ((branches (magit-region-values 'branch t))
+    (let ((magit--refresh-cache (or magit--refresh-cache (list (cons 0 0))))
+          (branches (magit-region-values 'branch t))
           (force current-prefix-arg))
       (if (length> branches 1)
           (magit-confirm t nil "Delete %d branches" nil branches)
@@ -679,7 +681,9 @@ prompt is confusing."
         ((setq branches (cl-set-difference branches unmerged :test #'equal)))
         ((user-error "Abort")))
       (list branches force)))
-  (let ((refs (mapcar #'magit-ref-fullname branches)))
+  (let ((refs (let ((magit--refresh-cache
+                     (or magit--refresh-cache (list (cons 0 0)))))
+                (mapcar #'magit-ref-fullname branches))))
     ;; If a member of refs is nil, that means that
     ;; the respective branch name is ambiguous.
     (when-let ((ambiguous (seq-filter #'null refs)))
@@ -695,11 +699,23 @@ prompt is confusing."
     (cond
       ((string-prefix-p "refs/remotes/" (car refs))
        (let* ((remote (car (magit-split-branch-name (substring (car refs) 13))))
-              (offset (1+ (length remote))))
+              (offset (1+ (length remote)))
+              (short-oids
+               (when (length> refs 1)
+                 (let ((ht (make-hash-table :test #'equal)))
+                   (dolist (line (magit-git-lines
+                                  "for-each-ref"
+                                  "--format=%(refname)%00%(objectname:short)"
+                                  refs))
+                     (when-let ((sep (string-search "\0" line)))
+                       (puthash (substring line 0 sep)
+                                (substring line (1+ sep))
+                                ht)))
+                   ht))))
          (cond
            ((magit-confirm 'delete-branch-on-remote
               (list "Deleting local %s.  Also delete on %s"
-                    (magit-ref-fullname (car branches))
+                    (car refs)
                     remote)
               (list "Deleting %d local refs.  Also delete on %s"
                     (length refs)
@@ -709,7 +725,8 @@ prompt is confusing."
             ;; but this is better than nothing.
             (dolist (ref refs)
               (message "Delete %s (was %s)" ref
-                       (magit-rev-parse "--short" ref)))
+                       (or (and short-oids (gethash ref short-oids))
+                           (magit-rev-parse "--short" ref))))
             ;; Assume the branches actually still exist on the remote.
             (magit-run-git-async
              "push" "--delete"
@@ -723,13 +740,20 @@ prompt is confusing."
            (t
             (dolist (ref refs)
               (message "Delete %s (was %s)" ref
-                       (magit-rev-parse "--short" ref))
-              (magit-call-git "update-ref" "-d" ref))
+                       (or (and short-oids (gethash ref short-oids))
+                           (magit-rev-parse "--short" ref))))
+            (if (length> refs 1)
+                (with-temp-buffer
+                  (dolist (ref refs)
+                    (insert "delete " ref "\n"))
+                  (magit-run-git-with-input "update-ref" "--stdin"))
+              (magit-call-git "update-ref" "-d" (car refs)))
             (magit-refresh)))))
       ((length> branches 1)
-       (setq branches (delete (magit-get-current-branch) branches))
-       (mapc #'magit-branch-maybe-delete-pr-remote branches)
-       (mapc #'magit-branch-unset-pushRemote branches)
+       (let ((magit--refresh-cache (or magit--refresh-cache (list (cons 0 0)))))
+         (setq branches (delete (magit-get-current-branch) branches))
+         (mapc #'magit-branch-maybe-delete-pr-remote branches)
+         (mapc #'magit-branch-unset-pushRemote branches))
        (magit-run-git "branch" (if force "-D" "-d") branches))
       (t ; And now for something completely different.
        (let* ((branch (car branches))
@@ -764,8 +788,9 @@ prompt is confusing."
                       (magit-call-git "checkout" target))
              (`abort  (user-error "Abort")))
            (setq force t))
-         (magit-branch-maybe-delete-pr-remote branch)
-         (magit-branch-unset-pushRemote branch)
+         (let ((magit--refresh-cache (or magit--refresh-cache (list (cons 0 0)))))
+           (magit-branch-maybe-delete-pr-remote branch)
+           (magit-branch-unset-pushRemote branch))
          (magit-run-git "branch" (if force "-D" "-d") branch))))))
 
 (put 'magit-branch-delete 'interactive-only t)
@@ -794,27 +819,38 @@ prompt is confusing."
                        nil t))
                 (magit-call-git "remote" "rm" remote)
               (magit-call-git "config" "--unset-all" variable
-                              (format "^%s$" (regexp-quote refspec))))))))))
+                              (format "^%s$" (regexp-quote refspec))))
+            (when magit--refresh-cache
+              (setcdr magit--refresh-cache nil))))))))
 
 (defun magit-branch-unset-pushRemote (branch)
-  (magit-set nil "branch" branch "pushRemote"))
+  (when (magit-get "branch" branch "pushRemote")
+    (magit-set nil "branch" branch "pushRemote")))
 
 (defun magit-delete-remote-branch-sentinel (remote refs process event)
   (cond-let*
     ((not (memq (process-status process) '(exit signal))))
     ([_(= (process-exit-status process) 1)]
-     [on-remote (mapcar (##concat "refs/remotes/" remote "/" %)
-                        (magit-remote-list-branches remote))]
-     [rest (seq-filter (##and (not (member % on-remote))
-                              (magit-ref-exists-p %))
-                       refs)]
+     [on-remote (let ((ht (make-hash-table :test #'equal)))
+                  (dolist (b (magit-remote-list-branches remote))
+                    (puthash (concat "refs/remotes/" remote "/" b) t ht))
+                  ht)]
+     [rest (let ((magit--refresh-cache (or magit--refresh-cache (list (cons 0 0)))))
+             (seq-filter (##and (not (gethash % on-remote))
+                                (magit-ref-exists-p %))
+                         refs))]
      (process-put process 'inhibit-refresh t)
      (magit-process-sentinel process event)
      (setq magit-this-error nil)
      (message "Some remote branches no longer exist.  %s"
               "Deleting just the local tracking refs instead...")
-     (dolist (ref rest)
-       (magit-call-git "update-ref" "-d" ref))
+     (if (length> rest 1)
+         (with-temp-buffer
+           (dolist (ref rest)
+             (insert "delete " ref "\n"))
+           (magit-run-git-with-input "update-ref" "--stdin"))
+       (dolist (ref rest)
+         (magit-call-git "update-ref" "-d" ref)))
      (magit-refresh)
      (message "Deleting local remote-tracking refs...done"))
     ((magit-process-sentinel process event))))
