@@ -677,22 +677,25 @@ These sections can be expanded to show the respective commits."
   (magit-submodule-list-refresh))
 
 (defun magit-submodule-list-refresh ()
-  (setq tabulated-list-entries
-        (seq-keep #'magit-submodule--format-module (magit-list-module-paths)))
   (message "Listing submodules...")
+  (setq tabulated-list-entries
+        (let ((magit--refresh-cache (list (cons 0 0))))
+          (seq-keep #'magit-submodule--format-module (magit-list-module-paths))))
   (tabulated-list-init-header)
   (tabulated-list-print t)
   (message "Listing submodules...done"))
 
 (defun magit-submodule--format-module (module)
   (and (funcall magit-submodule-list-predicate module)
-       (let ((default-directory
-              (expand-file-name (file-name-as-directory module))))
+       (let* ((default-directory
+               (expand-file-name (file-name-as-directory module)))
+              (magit--refresh-cache (list (cons 0 0)))
+              (populated (file-exists-p ".git")))
          (list default-directory
                (vconcat
                 (mapcar
                  (pcase-lambda (`(,title ,width ,fn ,props))
-                   (or (and (or (file-exists-p ".git")
+                   (or (and (or populated
                                 (and
                                  (symbolp fn)
                                  (get fn 'magit-submodule-support-unpopulated)))

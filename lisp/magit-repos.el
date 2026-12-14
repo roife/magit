@@ -335,19 +335,20 @@ If it contains \"%s\" then the directory is substituted for that."
                   magit-repolist-columns))))
 
 (defun magit-repolist-refresh ()
+  (message "Listing repositories...")
   (setq tabulated-list-entries
         (mapcar #'magit-repolist--format-entry
                 (magit-list-repos-uniquify
                  (mapcar (##cons (file-name-nondirectory (directory-file-name %))
                                  %)
                          (magit-list-repos)))))
-  (message "Listing repositories...")
   (tabulated-list-init-header)
   (tabulated-list-print t)
   (message "Listing repositories...done"))
 
 (defun magit-repolist--format-entry (entry)
-  (pcase-let ((`(,id . ,default-directory) entry))
+  (pcase-let ((`(,id . ,default-directory) entry)
+              (magit--refresh-cache (list (cons 0 0))))
     (list default-directory
           (vconcat
            (mapcar (pcase-lambda (`(,title ,width ,fn ,props))
@@ -546,22 +547,26 @@ instead."
      (and (> depth 0)
           (or nested (not repop))
           (file-accessible-directory-p directory)
-          (mapcan (##and (file-directory-p %)
+          (mapcan (##and (not (string-equal (file-name-nondirectory %) ".git"))
+                         (file-directory-p %)
                          (magit-list-repos-1 % (1- depth) nested))
                   (directory-files directory t
                                    directory-files-no-dot-files-regexp t))))))
 
 (defun magit-list-repos-uniquify (alist)
-  (let (result (dict (make-hash-table :test #'equal)))
-    (dolist (a (delete-dups alist))
-      (puthash (car a) (cons (cdr a) (gethash (car a) dict)) dict))
+  (let (result
+        (seen (make-hash-table :test #'equal))
+        (dict (make-hash-table :test #'equal)))
+    (dolist (a alist)
+      (unless (gethash a seen)
+        (puthash a t seen)
+        (puthash (car a) (cons (cdr a) (gethash (car a) dict)) dict)))
     (maphash
      (lambda (key value)
        (if (length= value 1)
            (push (cons key (car value)) result)
          (setq result
-               (append
-                result
+               (nconc
                 (magit-list-repos-uniquify
                  (mapcar (lambda (v)
                            (cons (concat
@@ -572,7 +577,8 @@ instead."
                                    (directory-file-name
                                     (substring v 0 (- (1+ (length key)))))))
                                  v))
-                         value))))))
+                         value))
+                result))))
      dict)
     result))
 
