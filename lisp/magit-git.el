@@ -2788,11 +2788,32 @@ In log and revision buffers the first regexp submatch becomes the
 In refs buffers the displayed text is controlled by other means
 and this option only controls what face is used.")
 
+(defun magit--tag-name-set ()
+  (magit--with-refresh-cache (list default-directory 'magit--tag-name-set)
+    (let ((ht (make-hash-table :test #'equal)))
+      (dolist (tag (magit-git-lines "for-each-ref" "--format=%(refname:short)"
+                                    "refs/tags"))
+        (puthash tag t ht))
+      ht)))
+
+(defun magit--remote-head-table ()
+  (magit--with-refresh-cache (list default-directory 'magit--remote-head-table)
+    (let ((ht (make-hash-table :test #'equal)))
+      (dolist (line (magit-git-lines
+                     "for-each-ref" "--format=%(refname)%00%(symref)"
+                     "refs/remotes/*/HEAD"))
+        (when-let ((sep (string-search "\0" line)))
+          (let ((target (substring line (1+ sep))))
+            (unless (equal target "")
+              (puthash (substring line 0 sep) target ht)))))
+      ht)))
+
 (defun magit-format-ref-labels (string)
   (save-match-data
     (let ((refs (split-string
                  (replace-regexp-in-string "\\(tag: \\|HEAD -> \\)" "" string)
                  ", " t))
+          (tag-set (and magit--refresh-cache (magit--tag-name-set)))
           state head upstream tags branches remotes other combined)
       (dolist (ref refs)
         (let* ((face (cdr (seq-find (##string-match (car %) ref)
@@ -2800,7 +2821,9 @@ and this option only controls what face is used.")
                (name (match-str 1 ref))
                (name (if (and name
                               (not (string-prefix-p "refs/tags/" ref))
-                              (magit-rev-verify (concat "refs/tags/" name)))
+                              (if tag-set
+                                  (gethash name tag-set)
+                                (magit-rev-verify (concat "refs/tags/" name))))
                          (magit-ref-abbrev ref)
                        (or name ref)))
                (name (magit--propertize-face name face)))
@@ -2813,22 +2836,27 @@ and this option only controls what face is used.")
             (magit-branch-local   (push name branches))
             (magit-branch-remote  (push name remotes))
             (t                    (push name other)))))
-      (setq remotes
-            (seq-keep
-             (lambda (name)
-               (if (string-match "\\`\\([^/]*\\)/\\(.*\\)\\'" name)
-                   (let ((r (match-str 1 name))
-                         (b (match-str 2 name)))
-                     (and (not (equal b "HEAD"))
-                          (if (equal (concat "refs/remotes/" name)
-                                     (magit-git-string
-                                      "symbolic-ref"
-                                      (format "refs/remotes/%s/HEAD" r)))
-                              (magit--propertize-face
-                               name 'magit-branch-remote-head)
-                            name)))
-                 name))
-             remotes))
+      (when remotes
+        (let ((remote-heads (and magit--refresh-cache
+                                 (magit--remote-head-table))))
+          (setq remotes
+                (seq-keep
+                 (lambda (name)
+                   (if (string-match "\\`\\([^/]*\\)/\\(.*\\)\\'" name)
+                       (let ((r (match-str 1 name))
+                             (b (match-str 2 name)))
+                         (and (not (equal b "HEAD"))
+                              (let* ((ref (format "refs/remotes/%s/HEAD" r))
+                                     (sym (if remote-heads
+                                              (gethash ref remote-heads)
+                                            (magit-git-string
+                                             "symbolic-ref" ref))))
+                                (if (equal (concat "refs/remotes/" name) sym)
+                                    (magit--propertize-face
+                                     name 'magit-branch-remote-head)
+                                  name))))
+                     name))
+                 remotes))))
       (let* ((current (magit-get-current-branch))
              (target  (magit-get-upstream-branch current)))
         (dolist (name branches)
