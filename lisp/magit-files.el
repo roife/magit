@@ -95,7 +95,8 @@ the line and column corresponding to that location."
   "Read FILE from REV into a buffer and return the buffer.
 REV is a revision or one of \"{worktree}\" or \"{index}\".
 Non-interactively REV can also be a blob object."
-  (let* ((rev (pcase rev
+  (let* ((magit--refresh-cache (or magit--refresh-cache (list (cons 0 0))))
+         (rev (pcase rev
                 ('nil "{worktree}")
                 ((and "{index}"
                       (guard (length> (magit--file-index-stages file) 1)))
@@ -606,11 +607,14 @@ the same location in the respective file in the working tree."
     (user-error "Not visiting a blob")))
 
 (defun magit-blob-visit (rev file)
-  (magit-find-file rev file)
-  (unless (member rev '("{worktree}" "{index}"))
-    (apply #'message "%s (%s %s ago)"
-           (magit-rev-format "%s" rev)
-           (magit--age (magit-rev-format "%ct" rev)))))
+  (let ((magit--refresh-cache (or magit--refresh-cache (list (cons 0 0)))))
+    (magit-find-file rev file)
+    (unless (member rev '("{worktree}" "{index}"))
+      (when-let* ((line (magit-rev-format "%ct%x00%s" rev))
+                  (sep (string-search "\0" line)))
+        (apply #'message "%s (%s %s ago)"
+               (substring line (1+ sep))
+               (magit--age (substring line 0 sep)))))))
 
 (defun magit-blob-ancestor (rev file)
   (pcase rev
@@ -629,14 +633,13 @@ the same location in the respective file in the working tree."
   (pcase rev
     ("{worktree}" nil)
     ("{index}" (list "{worktree}" file))
-    (_ (let ((lines (magit-with-toplevel
-                      (magit-git-lines "log" "--format=%h" "--name-only"
-                                       "--follow" "HEAD" "--" file))))
-         (catch 'found
-           (while lines
-             (if (equal (nth 2 lines) rev)
-                 (throw 'found (list (nth 0 lines) (nth 1 lines)))
-               (setq lines (nthcdr 2 lines))))
+    (_ (let ((lines (and (magit-rev-ancestor-p rev "HEAD")
+                         (magit-with-toplevel
+                           (magit-git-lines "log" "--format=%h" "--name-only"
+                                            "--follow" (concat rev "..HEAD")
+                                            "--" file)))))
+         (if (>= (length lines) 2)
+             (last lines 2)
            (list (if (magit-anything-staged-p nil file) "{index}" "{worktree}")
                  file))))))
 

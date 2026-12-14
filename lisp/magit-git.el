@@ -1497,11 +1497,17 @@ tracked file."
                      (magit-file-tracked-p file))))
       (file-relative-name file dir))))
 
+(defun magit-revision-file-p (rev file)
+  "Return non-nil if FILE exists in revision REV."
+  (and rev file
+       (not (null (magit-git-string "ls-tree" "--full-tree" "--name-only"
+                                    rev "--" file)))))
+
 (defun magit--rev-file-name (file rev other-rev)
   "For FILE, potentially renamed between REV and OTHER-REV, return name in REV.
 Return nil, if FILE appears neither in REV nor OTHER-REV,
 or if no rename is detected."
-  (or (car (member file (magit-revision-files rev)))
+  (or (and (magit-revision-file-p rev file) file)
       (and$ (magit-renamed-files rev other-rev)
             (car (rassoc file $)))))
 
