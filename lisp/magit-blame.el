@@ -413,20 +413,29 @@ modes is toggled, then this mode also gets toggled automatically.
 
 ;;; Process
 
+(defvar-local magit-blame--line-cursor nil)
+
 (defun magit-blame--run (args)
   (magit-with-toplevel
+    (when (and magit-blame-process (process-live-p magit-blame-process))
+      (kill-process magit-blame-process))
     (unless magit-blame-mode
       (magit-blame-mode 1))
+    (setq magit-blame-cache (make-hash-table :test #'equal))
+    (setq magit-blame--line-cursor nil)
     (message "Blaming...")
-    (magit-blame-run-process
-     (and (not (equal magit-buffer-revision "{index}"))
-          magit-buffer-revision)
-     (magit-file-relative-name nil (not magit-buffer-file-name))
-     (if (memq magit-blame-type '(final removal))
-         (cons "--reverse" args)
-       args)
-     (list (line-number-at-pos (window-start))
-           (line-number-at-pos (1- (window-end nil t)))))
+    (let* ((wstart (window-start))
+           (wend (max wstart (1- (window-end nil t))))
+           (start-line (line-number-at-pos wstart))
+           (end-line (+ start-line (count-lines wstart wend))))
+      (magit-blame-run-process
+       (and (not (equal magit-buffer-revision "{index}"))
+            magit-buffer-revision)
+       (magit-file-relative-name nil (not magit-buffer-file-name))
+       (if (memq magit-blame-type '(final removal))
+           (cons "--reverse" args)
+         args)
+       (list start-line end-line)))
     (set-process-sentinel magit-this-process
                           #'magit-blame-process-quickstart-sentinel)))
 
@@ -438,7 +447,8 @@ modes is toggled, then this mode also gets toggled automatically.
     (set-process-filter   process #'magit-blame-process-filter)
     (set-process-sentinel process #'magit-blame-process-sentinel)
     (process-put process 'arguments (list rev file args))
-    (setq magit-blame-cache (make-hash-table :test #'equal))
+    (unless magit-blame-cache
+      (setq magit-blame-cache (make-hash-table :test #'equal)))
     (setq magit-blame-process process)))
 
 (defun magit-blame-process-quickstart-sentinel (process event)
@@ -456,17 +466,21 @@ modes is toggled, then this mode also gets toggled automatically.
     (when (memq status '(exit signal))
       (kill-buffer (process-buffer process))
       (kill-buffer (process-get process 'stderr-buf))
-      (if (and (eq status 'exit)
-               (zerop (process-exit-status process)))
-          (unless quiet
-            (message "Blaming...done"))
-        (magit-blame-assert-buffer process)
-        (with-current-buffer (process-get process 'command-buf)
-          (cond (magit-blame-mode
-                 (magit-blame-mode -1)
-                 (message "Blaming...failed"))
-                ((message "Blaming...aborted")))))
-      (kill-local-variable 'magit-blame-process))))
+      (let ((cmd-buf (process-get process 'command-buf)))
+        (if (and (eq status 'exit)
+                 (zerop (process-exit-status process)))
+            (unless quiet
+              (message "Blaming...done"))
+          (magit-blame-assert-buffer process)
+          (with-current-buffer cmd-buf
+            (cond (magit-blame-mode
+                   (magit-blame-mode -1)
+                   (message "Blaming...failed"))
+                  ((message "Blaming...aborted")))))
+        (when (buffer-live-p cmd-buf)
+          (with-current-buffer cmd-buf
+            (when (eq magit-blame-process process)
+              (kill-local-variable 'magit-blame-process))))))))
 
 (defun magit-blame-process-filter (process string)
   (internal-default-process-filter process string)
@@ -479,18 +493,22 @@ modes is toggled, then this mode also gets toggled automatically.
       (setq cache magit-blame-cache))
     (with-current-buffer (process-buffer process)
       (goto-char pos)
-      (while (and (< (point) mark)
-                  (save-excursion (re-search-forward "^filename .+\n" nil t)))
-        (pcase-let* ((`(,chunk ,revinfo)
-                      (magit-blame--parse-chunk type))
-                     (rev (oref chunk orig-rev)))
-          (if revinfo
-              (puthash rev revinfo cache)
-            (setq revinfo
-                  (or (gethash rev cache)
-                      (puthash rev (magit-blame--commit-alist rev) cache))))
-          (magit-blame--make-overlays buf chunk revinfo))
-        (process-put process 'parsed (point))))))
+      (let ((parsed nil))
+        (while (and (< (point) mark)
+                    (save-excursion (re-search-forward "^filename .+\n" nil t)))
+          (pcase-let* ((`(,chunk ,revinfo)
+                        (magit-blame--parse-chunk type))
+                       (rev (oref chunk orig-rev)))
+            (if revinfo
+                (puthash rev revinfo cache)
+              (setq revinfo
+                    (or (gethash rev cache)
+                        (puthash rev (magit-blame--commit-alist rev) cache))))
+            (magit-blame--make-overlays buf chunk revinfo))
+          (setq parsed t))
+        (when parsed
+          (delete-region (point-min) (point))
+          (process-put process 'parsed (point-min)))))))
 
 (defun magit-blame--parse-chunk (type)
   (let (chunk revinfo)
@@ -550,17 +568,21 @@ modes is toggled, then this mode also gets toggled automatically.
       (save-restriction
         (widen)
         (let* ((line (oref chunk final-line))
-               (beg (magit-blame--line-beginning-position line))
-               (end (magit-blame--line-beginning-position
-                     (+ line (oref chunk num-lines))))
+               (num  (oref chunk num-lines))
+               (beg  (magit-blame--line-beginning-position line))
+               (end  (progn (goto-char beg)
+                            (forward-line num)
+                            (point)))
                (before (magit-blame-chunk-at (1- beg))))
           (when (and before
                      (equal (oref before orig-rev)
                             (oref chunk orig-rev)))
-            (setq beg (magit-blame--line-beginning-position
-                       (oset chunk final-line (oref before final-line))))
-            (incf (oref chunk num-lines)
-                  (oref before num-lines)))
+            (let ((bnum (oref before num-lines)))
+              (oset chunk final-line (oref before final-line))
+              (goto-char beg)
+              (forward-line (- bnum))
+              (setq beg (point))
+              (incf (oref chunk num-lines) bnum)))
           (magit-blame--remove-overlays beg end)
           (when magit-blame--make-margin-overlays
             (magit-blame--make-margin-overlays chunk revinfo beg end))
@@ -569,9 +591,19 @@ modes is toggled, then this mode also gets toggled automatically.
 
 (defun magit-blame--line-beginning-position (line)
   (save-excursion
-    (goto-char (point-min))
-    (forward-line (1- line))
-    (point)))
+    (let ((tick (buffer-chars-modified-tick))
+          (cur  magit-blame--line-cursor))
+      (if (and cur
+               (= (aref cur 0) tick)
+               (< (abs (- line (aref cur 1))) line))
+          (progn
+            (goto-char (aref cur 2))
+            (forward-line (- line (aref cur 1))))
+        (goto-char (point-min))
+        (forward-line (1- line)))
+      (let ((pos (point)))
+        (setq magit-blame--line-cursor (vector tick line pos))
+        pos))))
 
 (defun magit-blame--make-margin-overlays (chunk revinfo beg end)
   (save-excursion
@@ -672,17 +704,17 @@ modes is toggled, then this mode also gets toggled automatically.
   (overlay-put ov 'font-lock-face (magit-blame--style-get 'highlight-face)))
 
 (defun magit-blame--format-string (ov format face)
-  (let* ((chunk   (overlay-get ov 'magit-blame-chunk))
-         (revinfo (overlay-get ov 'magit-blame-revinfo))
-         (key     (list format face))
-         (string  (cdr (assoc key revinfo))))
-    (unless string
-      (setq string
-            (and format
-                 (magit-blame--format-string-1 (oref chunk orig-rev)
-                                               revinfo format face)))
-      (nconc revinfo (list (cons key string))))
-    string))
+  (when format
+    (let* ((chunk   (overlay-get ov 'magit-blame-chunk))
+           (revinfo (overlay-get ov 'magit-blame-revinfo))
+           (key     (list format face))
+           (cell    (assoc key revinfo)))
+      (if cell
+          (cdr cell)
+        (let ((string (magit-blame--format-string-1 (oref chunk orig-rev)
+                                                    revinfo format face)))
+          (nconc revinfo (list (cons key string)))
+          string)))))
 
 (defun magit-blame--format-string-1 (rev revinfo format face)
   (let ((str
@@ -702,15 +734,33 @@ modes is toggled, then this mode also gets toggled automatically.
                          (p0 (magit-blame--format-time-string
                               (cdr (assoc k1 revinfo))
                               (cdr (assoc k2 revinfo)))
-                             f)))
-              `((?H . ,(p0 rev                             'magit-blame-hash))
-                (?h . ,(p0 (magit-blame--abbrev-hash rev)  'magit-blame-hash))
-                (?s . ,(p1 "summary"                       'magit-blame-summary))
-                (?a . ,(p1 "author"                        'magit-blame-name))
-                (?c . ,(p1 "committer"                     'magit-blame-name))
-                (?A . ,(p2 "author-time"    "author-tz"    'magit-blame-date))
-                (?C . ,(p2 "committer-time" "committer-tz" 'magit-blame-date))
-                (?f . "")))))))
+                             f))
+                       (has (ch)
+                         (string-match-p (format "%%-?[0-9.]*%c" ch) format)))
+              (let (spec)
+                (when (has ?H)
+                  (push (cons ?H (p0 rev 'magit-blame-hash)) spec))
+                (when (has ?h)
+                  (push (cons ?h (p0 (magit-blame--abbrev-hash rev)
+                                     'magit-blame-hash))
+                        spec))
+                (when (has ?s)
+                  (push (cons ?s (p1 "summary" 'magit-blame-summary)) spec))
+                (when (has ?a)
+                  (push (cons ?a (p1 "author" 'magit-blame-name)) spec))
+                (when (has ?c)
+                  (push (cons ?c (p1 "committer" 'magit-blame-name)) spec))
+                (when (has ?A)
+                  (push (cons ?A (p2 "author-time" "author-tz"
+                                     'magit-blame-date))
+                        spec))
+                (when (has ?C)
+                  (push (cons ?C (p2 "committer-time" "committer-tz"
+                                     'magit-blame-date))
+                        spec))
+                (when (has ?f)
+                  (push (cons ?f "") spec))
+                spec))))))
     (if-let ((width (and (string-suffix-p "%f" format)
                          (magit-blame--style-get 'margin-width))))
         (concat str
