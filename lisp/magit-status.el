@@ -482,9 +482,11 @@ Type \\[magit-commit] to create a commit.
 
 ;;;###autoload
 (defun magit-status-setup-buffer (&optional directory)
-  (let ((default-directory (or directory default-directory)))
+  (let ((default-directory (or directory default-directory))
+        (magit--refresh-cache (or magit--refresh-cache (list (cons 0 0)))))
     (when (file-remote-p default-directory)
       (magit-git-version-assert))
+    (magit-status--prime-repo-info-for-dir default-directory)
     (pcase-let
         ((`(,dargs ,dfiles) (magit-diff--get-value 'magit-status-mode 'status))
          (`(,largs ,lfiles) (magit-log--get-value  'magit-status-mode 'status)))
@@ -498,24 +500,70 @@ Type \\[magit-commit] to create a commit.
         (magit-buffer-log-files  lfiles)))))
 
 (defvar-local magit--status-repo-info nil
-  "Cached (DEFAULT-DIRECTORY TOPLEVEL GITDIR BARE-P) for this status buffer.")
+  "Cached (DEFAULT-DIRECTORY TOPLEVEL GITDIR BARE-P TRUENAME-P) for this buffer.")
+
+(defun magit-status--prime-repo-info-for-dir (dir)
+  "Resolve toplevel, gitdir, and bare-repo-p for DIR in one git call."
+  (when (and magit--refresh-cache
+             (not (getenv "GIT_DIR"))
+             (not (getenv "GIT_WORK_TREE")))
+    (let ((default-directory dir)
+          (magit-git-debug nil))
+      (magit--with-temp-process-buffer
+        (when (zerop (magit-process-git
+                      (list t nil)
+                      '("rev-parse" "--show-toplevel" "--show-cdup"
+                        "--git-dir" "--is-bare-repository")))
+          (goto-char (point-min))
+          (let* ((raw-top (magit--eol-substring))
+                 (cdup    (progn (forward-line 1) (magit--eol-substring)))
+                 (raw-gd  (progn (forward-line 1) (magit--eol-substring)))
+                 (bare-s  (progn (forward-line 1) (magit--eol-substring))))
+            (when (and (> (length raw-top) 0)
+                       (> (length raw-gd) 0)
+                       (member bare-s '("true" "false")))
+              (let* ((top-expanded (magit-expand-git-file-name raw-top))
+                     (top (or (and (not find-file-visit-truename)
+                                   (let* ((updir (file-name-as-directory cdup))
+                                          (updir (if (file-name-absolute-p updir)
+                                                     (concat (file-remote-p dir) updir)
+                                                   (expand-file-name updir dir))))
+                                     (and (file-equal-p updir top-expanded)
+                                          updir)))
+                              (file-name-as-directory
+                               (concat (file-remote-p dir) top-expanded))))
+                     (gdir (file-name-as-directory
+                            (let ((gd (magit-expand-git-file-name raw-gd)))
+                              (if (file-remote-p gd)
+                                  gd
+                                (concat (file-remote-p dir) gd)))))
+                     (bare-out (concat bare-s "\n")))
+                (dolist (d (if (equal dir top) (list dir) (list dir top)))
+                  (magit--refresh-cache-put (cons d 'magit-toplevel) top)
+                  (magit--refresh-cache-put (list d 'magit-gitdir nil) gdir)
+                  (magit--refresh-cache-put
+                   (list d 'magit-git-output '("rev-parse" "--is-bare-repository"))
+                   bare-out))))))))))
 
 (defun magit-status--seed-repo-info ()
   "Populate refresh cache with verified repository metadata."
   (when (and magit--refresh-cache
              (not (getenv "GIT_DIR"))
              (not (getenv "GIT_WORK_TREE")))
-    (let ((info magit--status-repo-info))
+    (let ((info magit--status-repo-info)
+          (truename-p (and find-file-visit-truename t)))
       (unless (and info
                    (equal (nth 0 info) default-directory)
+                   (eq (nth 4 info) truename-p)
                    (file-directory-p (nth 2 info)))
         (let* ((top (magit-toplevel))
                (gdir (magit-gitdir))
                (bare (magit-bare-repo-p)))
-          (setq info (and top gdir (list default-directory top gdir bare))
+          (setq info (and top gdir
+                          (list default-directory top gdir bare truename-p))
                 magit--status-repo-info info)))
       (when info
-        (pcase-let ((`(,_dir ,top ,gdir ,bare) info))
+        (pcase-let ((`(,_dir ,top ,gdir ,bare ,_tn) info))
           (magit--refresh-cache-put (cons default-directory 'magit-toplevel) top)
           (magit--refresh-cache-put (list default-directory 'magit-gitdir nil) gdir)
           (magit--refresh-cache-put
@@ -908,6 +956,65 @@ Type \\[magit-commit] to create a commit.
           (setq i (1+ i)))))
     (and ok fns (nreverse fns))))
 
+(defun magit-status--prefetch-incremental (untracked-mode)
+  "Run lock-free porcelain=v2 and visible file diffs in one parallel wave."
+  (when (and (not (magit-bare-repo-p))
+             (magit-git-version>= "2.15.0"))
+    (let* ((ign-sub (seq-find (##string-prefix-p "--ignore-submodules=" %)
+                              magit-buffer-diff-args))
+           (status-args (magit-status--porcelain-v2-args
+                         untracked-mode ign-sub nil))
+           (no-lock-gargs (cons "--no-optional-locks"
+                                magit-git-global-arguments))
+           (no-lit (remove "--literal-pathspecs" magit-git-global-arguments))
+           (ita-arg (unless (seq-some (##string-prefix-p "-C" %)
+                                      magit-buffer-diff-args)
+                      "--ita-visible-in-index"))
+           (specs (list (list 'status status-args no-lock-gargs))))
+      (cond
+        ((magit-diff--use-lazy-file-diffs-p)
+         (when (and magit-section-preserve-visibility
+                    magit-section-visibility-cache)
+           (pcase-dolist (`(,ident . ,vis) magit-section-visibility-cache)
+             (when (eq vis 'show)
+               (pcase ident
+                 (`((file . ,file) (,stype) (status))
+                  (when (memq stype '(unstaged staged))
+                    (let ((args (flatten-tree
+                                 (list "diff"
+                                       (and (eq stype 'staged) "--cached")
+                                       ita-arg magit-buffer-diff-args
+                                       "--no-prefix" "--" file))))
+                      (push (list (cons 'git-insert args) args no-lit)
+                            specs)))))))))
+        (t
+         (let ((gargs (if (any (##string-prefix-p "--color-moved" %)
+                               magit-buffer-diff-args)
+                          (append magit-diff--reset-non-color-moved no-lit)
+                        no-lit)))
+           (let ((uargs (magit-diff--build-diff-args
+                         "diff"
+                         (flatten-tree (list magit-buffer-diff-args "--no-prefix"
+                                             "--" magit-buffer-diff-files))))
+                 (sargs (magit-diff--build-diff-args
+                         "diff"
+                         (flatten-tree (list "--cached" magit-buffer-diff-args
+                                             "--no-prefix" "--"
+                                             magit-buffer-diff-files)))))
+             (push (list (cons 'git-insert uargs) uargs gargs) specs)
+             (push (list (cons 'git-insert sargs) sargs gargs) specs)))))
+      (pcase-dolist (`(,key ,exit . ,out) (magit--run-git-parallel specs))
+        (cond
+          ((eq key 'status)
+           (when (zerop exit)
+             (magit--refresh-cache-put
+              (list default-directory 'magit-porcelain-v2)
+              (magit-status--parse-porcelain-v2 out untracked-mode ign-sub))))
+          ((and (consp key) (eq (car key) 'git-insert) (zerop exit))
+           (magit--refresh-cache-put
+            (list default-directory 'magit-git-insert (cdr key))
+            (cons exit out))))))))
+
 (defun magit-status--refresh-file-sections-incrementally ()
   "Refresh only `untracked', `unstaged', and `staged' sections in place.
 Return non-nil if the incremental refresh succeeded, or nil to
@@ -952,9 +1059,14 @@ fall back to a full `magit-refresh-buffer'."
                (own-stderr (not magit--refresh-stderr-file))
                (magit--refresh-stderr-file
                 (or magit--refresh-stderr-file (list nil)))
+               (magit--incremental-untracked-mode
+                (or magit--status-last-untracked-mode
+                    (magit-status--untracked-mode)))
                (positions (magit--refresh-buffer-get-positions))
                (del-beg (marker-position (oref (car old-file-secs) start)))
                (del-end (marker-position (oref (car (last old-file-secs)) end))))
+          (magit-status--seed-repo-info)
+          (magit-status--prefetch-incremental magit--incremental-untracked-mode)
           (unwind-protect
               (progn
                 (deactivate-mark)

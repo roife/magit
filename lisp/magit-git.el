@@ -1222,6 +1222,9 @@ not belong to a linked worktree."
                    gitdir)
       (push (cons topdir gitdir) magit--separated-gitdirs))))
 
+(defvar magit--status-repo-info nil)
+(defvar magit--incremental-untracked-mode nil)
+
 (defun magit-toplevel (&optional directory)
   "Return the absolute path to the toplevel of the current repository.
 
@@ -1240,8 +1243,16 @@ When a symlink to a sub-directory of the working tree is involved,
 or when called from within a sub-directory of the gitdir or from the
 toplevel of a gitdir, which itself is not located within the working
 tree, then it is not possible to avoid returning the truename."
-  (magit--with-refresh-cache
-      (cons (or directory default-directory) 'magit-toplevel)
+  (if (and (not directory)
+           magit--status-repo-info
+           (equal (nth 0 magit--status-repo-info) default-directory)
+           (eq (nth 4 magit--status-repo-info) (and find-file-visit-truename t))
+           (not (getenv "GIT_DIR"))
+           (not (getenv "GIT_WORK_TREE"))
+           (file-directory-p (nth 2 magit--status-repo-info)))
+      (nth 1 magit--status-repo-info)
+    (magit--with-refresh-cache
+        (cons (or directory default-directory) 'magit-toplevel)
     (magit--with-safe-default-directory directory
       (cond-let*
         ([top+cdup
@@ -1327,7 +1338,7 @@ tree, then it is not possible to avoid returning the truename."
             [_(file-equal-p (magit-gitdir) gitdir)]
             default-directory)
            ;; Step outside the control directory to enter the working tree.
-           ((file-name-parent-directory gitdir))))))))
+           ((file-name-parent-directory gitdir)))))))))
 
 (defun magit--toplevel-safe ()
   (or (magit-toplevel)
@@ -1479,7 +1490,8 @@ is always ignored.
 
 See also `magit-untracked-files'."
   (and-let*
-      ((value (or (and (local-variable-p 'magit-status-show-untracked-files)
+      ((value (or magit--incremental-untracked-mode
+                  (and (local-variable-p 'magit-status-show-untracked-files)
                        magit-status-show-untracked-files)
                   (pcase (magit-get "--local" "status.showUntrackedFiles")
                     ((or "no" "off" "false" "0") 'no)
