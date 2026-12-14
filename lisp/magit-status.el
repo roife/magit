@@ -539,6 +539,7 @@ Type \\[magit-commit] to create a commit.
 Return non-nil if the incremental refresh succeeded, or nil to
 fall back to a full `magit-refresh-buffer'."
   (and-let* ((_(not magit-this-error))
+             (_(not magit--refresh-needed))
              (_(and magit-root-section
                     (eq (oref magit-root-section type) 'status)))
              (file-fns (magit-status--contiguous-file-inserters))

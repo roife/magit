@@ -313,16 +313,23 @@ and `magit-refresh-buffer-hook' (which runs on every refresh)."
 (defcustom magit-refresh-status-buffer t
   "Whether the status buffer is refreshed after running git.
 
-When this is non-nil, then the status buffer is automatically
-refreshed after running git for side-effects, in addition to the
-current Magit buffer, which is always refreshed automatically.
+When this is t, then the status buffer is always refreshed
+automatically after running git for side-effects, in addition to
+the current Magit buffer, which is always refreshed automatically.
+
+When this is `visible' (or `lazy'), then the status buffer is
+refreshed immediately only if it is currently displayed in a
+visible window; otherwise it is marked stale and automatically
+refreshed as soon as it becomes visible again.
 
 Only set this to nil after exhausting all other options to
 improve performance."
   :package-version '(magit . "2.4.0")
   :group 'magit-refresh
   :group 'magit-status
-  :type 'boolean)
+  :type '(choice (const :tag "Always" t)
+                 (const :tag "Immediately if visible, else on display" visible)
+                 (const :tag "Never" nil)))
 
 (defcustom magit-refresh-verbose nil
   "Whether to revert Magit buffers verbosely."
@@ -1043,6 +1050,42 @@ window."
 
 (defvar magit-inhibit-refresh nil)
 (defvar magit--incremental-stage-refresh nil)
+(defvar-local magit--refresh-needed nil)
+(defvar magit--dirty-status-buffers nil)
+
+(defun magit--mark-status-buffer-dirty (buffer)
+  (with-current-buffer buffer
+    (setq magit--refresh-needed t))
+  (cl-pushnew buffer magit--dirty-status-buffers)
+  (add-hook 'window-buffer-change-functions #'magit--flush-dirty-status-buffers)
+  (add-hook 'window-selection-change-functions #'magit--flush-dirty-status-buffers))
+
+(defun magit--unmark-status-buffer-dirty (buffer)
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (setq magit--refresh-needed nil)))
+  (setq magit--dirty-status-buffers (delq buffer magit--dirty-status-buffers))
+  (unless magit--dirty-status-buffers
+    (remove-hook 'window-buffer-change-functions #'magit--flush-dirty-status-buffers)
+    (remove-hook 'window-selection-change-functions #'magit--flush-dirty-status-buffers)))
+
+(defun magit--flush-dirty-status-buffers (&optional _frame-or-window)
+  (unless (or magit-inhibit-refresh magit--refreshing-buffer-p)
+    (let (to-refresh dead)
+      (dolist (buf magit--dirty-status-buffers)
+        (cond ((not (buffer-live-p buf))
+               (push buf dead))
+              ((not (buffer-local-value 'magit--refresh-needed buf))
+               (push buf dead))
+              ((get-buffer-window-list buf nil 'visible)
+               (push buf to-refresh))))
+      (dolist (buf dead)
+        (magit--unmark-status-buffer-dirty buf))
+      (dolist (buf to-refresh)
+        (magit--unmark-status-buffer-dirty buf)
+        (when (buffer-live-p buf)
+          (with-current-buffer buf
+            (magit-refresh-buffer)))))))
 
 (defun magit-refresh ()
   "Refresh some buffers belonging to the current repository.
@@ -1072,8 +1115,11 @@ and `magit-unwind-refresh-hook'."
           (when-let ((buffer (and magit-refresh-status-buffer
                                   (not (derived-mode-p 'magit-status-mode))
                                   (magit-get-mode-buffer 'magit-status-mode))))
-            (with-current-buffer buffer
-              (magit-refresh-buffer)))
+            (if (and (memq magit-refresh-status-buffer '(visible lazy))
+                     (not (get-buffer-window-list buffer nil 'visible)))
+                (magit--mark-status-buffer-dirty buffer)
+              (with-current-buffer buffer
+                (magit-refresh-buffer))))
           (magit-run-hook-with-benchmark 'magit-post-refresh-hook)
           (when magit-refresh-verbose
             (let* ((c (caar magit--refresh-cache))
@@ -1113,6 +1159,8 @@ Run hooks `magit-pre-refresh-hook' and `magit-post-refresh-hook'."
 The arguments are for internal use."
   (interactive)
   (when-let ((refresh (magit--refresh-buffer-function)))
+    (when magit--refresh-needed
+      (magit--unmark-status-buffer-dirty (current-buffer)))
     (let ((magit--refreshing-buffer-p t)
           (magit--refresh-start-time (current-time))
           (magit--refresh-cache (or magit--refresh-cache (list (cons 0 0))))
