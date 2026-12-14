@@ -503,6 +503,143 @@ Type \\[magit-commit] to create a commit.
   (magit-insert-section (status)
     (magit-run-section-hook 'magit-status-sections-hook)))
 
+(defconst magit-status--file-section-types '(untracked unstaged staged))
+(defconst magit-status--file-section-inserters
+  '(magit-insert-untracked-files
+    magit-insert-unstaged-changes
+    magit-insert-staged-changes))
+(defconst magit-status--blocking-section-types
+  '(merge rebase-sequence am-sequence sequence
+    bisect-output bisect-rest bisect-log error))
+
+(defun magit-status--contiguous-file-inserters ()
+  (let (first-idx last-idx fns (idx 0) (ok t))
+    (dolist (fn magit-status-sections-hook)
+      (if (memq fn magit-status--file-section-inserters)
+          (progn
+            (unless first-idx (setq first-idx idx))
+            (setq last-idx idx)
+            (push fn fns))
+        (when first-idx
+          (setq ok nil)))
+      (setq idx (1+ idx)))
+    ;; Re-check whether any non-file inserter appeared between first and last.
+    (when (and first-idx (not ok))
+      (setq ok t)
+      (let ((i 0))
+        (dolist (fn magit-status-sections-hook)
+          (when (and (> i first-idx) (< i last-idx)
+                     (not (memq fn magit-status--file-section-inserters)))
+            (setq ok nil))
+          (setq i (1+ i)))))
+    (and ok fns (nreverse fns))))
+
+(defun magit-status--refresh-file-sections-incrementally ()
+  "Refresh only `untracked', `unstaged', and `staged' sections in place.
+Return non-nil if the incremental refresh succeeded, or nil to
+fall back to a full `magit-refresh-buffer'."
+  (and-let* ((_(not magit-this-error))
+             (_(and magit-root-section
+                    (eq (oref magit-root-section type) 'status)))
+             (file-fns (magit-status--contiguous-file-inserters))
+             (children (oref magit-root-section children)))
+    (let ((before nil)
+          (old-file-secs nil)
+          (after nil)
+          (state 'before)
+          (ok t))
+      (dolist (child children)
+        (let ((type (oref child type)))
+          (cond
+            ((memq type magit-status--blocking-section-types)
+             (setq ok nil))
+            ((memq type magit-status--file-section-types)
+             (when (seq-some (##eq (oref % type) 'module)
+                             (oref child children))
+               (setq ok nil))
+             (pcase state
+               ('before (setq state 'in) (push child old-file-secs))
+               ('in     (push child old-file-secs))
+               ('after  (setq ok nil))))
+            (t
+             (pcase state
+               ('before (push child before))
+               ('in     (setq state 'after) (push child after))
+               ('after  (push child after)))))))
+      (when (and ok old-file-secs)
+        (setq before (nreverse before)
+              old-file-secs (nreverse old-file-secs)
+              after (nreverse after))
+        (let* ((magit--refreshing-buffer-p t)
+               (magit--refresh-start-time (current-time))
+               (magit--refresh-cache
+                (or magit--refresh-cache (list (cons 0 0))))
+               (own-stderr (not magit--refresh-stderr-file))
+               (magit--refresh-stderr-file
+                (or magit--refresh-stderr-file (list nil)))
+               (positions (magit--refresh-buffer-get-positions))
+               (del-beg (marker-position (oref (car old-file-secs) start)))
+               (del-end (marker-position (oref (car (last old-file-secs)) end))))
+          (unwind-protect
+              (progn
+                (deactivate-mark)
+                (setq magit-section-pre-command-section nil)
+                (mapc #'delete-overlay magit-section-highlight-overlays)
+                (mapc #'delete-overlay magit-section-selection-overlays)
+                (mapc #'delete-overlay magit-section--region-overlays)
+                (setq magit-section-highlight-overlays nil)
+                (setq magit-section-selection-overlays nil)
+                (setq magit-section--region-overlays nil)
+                (setq magit-section-highlighted-sections nil)
+                (setq magit-section-focused-sections nil)
+                (setq magit--ellipses-sections nil)
+                (setq magit-section--opened-sections nil)
+                (dolist (old old-file-secs)
+                  (magit-map-sections
+                   (lambda (s)
+                     (when (markerp (oref s start))
+                       (set-marker (oref s start) nil))
+                     (when (markerp (oref s content))
+                       (set-marker (oref s content) nil))
+                     (when (markerp (oref s end))
+                       (set-marker (oref s end) nil)))
+                   old))
+                (let ((inhibit-read-only t)
+                      (magit-insert-section--parent magit-root-section)
+                      (magit-insert-section--oldroot nil)
+                      (magit-section-inhibit-markers nil)
+                      (magit-section-insert-in-reverse nil)
+                      (new-file-secs nil))
+                  (delete-region del-beg del-end)
+                  (goto-char del-beg)
+                  (oset magit-root-section children nil)
+                  (set-marker-insertion-type (oref magit-root-section end) t)
+                  (unwind-protect
+                      (progn
+                        (dolist (fn file-fns)
+                          (funcall fn))
+                        (setq new-file-secs (oref magit-root-section children)))
+                    (set-marker-insertion-type (oref magit-root-section end) nil)
+                    (oset magit-root-section children
+                          (append before new-file-secs after)))
+                  (let ((magit-section-cache-visibility nil))
+                    (dolist (sec new-file-secs)
+                      (if (oref sec hidden)
+                          (magit-section-hide sec)
+                        (magit-section-show sec)))))
+                (magit--refresh-buffer-set-positions positions)
+                (run-hooks 'magit-refresh-buffer-hook)
+                (magit-section-update-highlight)
+                (when-let ((_(bound-and-true-p hi-lock-mode))
+                           (fn (hi-lock-revert-buffer-rehighlight)))
+                  (funcall fn))
+                (set-buffer-modified-p nil)
+                (push (current-buffer) magit-section--refreshed-buffers)
+                t)
+            (when (and own-stderr (car magit--refresh-stderr-file))
+              (ignore-errors
+                (delete-file (car magit--refresh-stderr-file))))))))))
+
 (defun magit-status--get-file-position ()
   (and-let* ((_ magit-status-goto-file-position)
              (file (magit-file-relative-name)))

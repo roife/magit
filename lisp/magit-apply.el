@@ -291,6 +291,22 @@ return nil, possibly causing whitespace changes to be applied."
 
 ;;;; Stage
 
+(defcustom magit-stage-incremental-refresh nil
+  "Whether staging and unstaging in `magit-status-mode' refresh incrementally.
+
+When non-nil, staging or unstaging files, hunks, or regions inside a
+`magit-status-mode' buffer refreshes only the `untracked', `unstaged',
+and `staged' sections in place instead of rebuilding the entire status
+buffer (skipping headers, logs, stashes, and submodules).
+
+Automatically falls back to a full `magit-refresh' whenever a merge,
+rebase, cherry-pick, revert, am, or bisect is in progress, when
+submodule sections are involved, when an error occurs, or when
+`magit-status-sections-hook' does not group file sections contiguously."
+  :group 'magit-status
+  :group 'magit-refresh
+  :type 'boolean)
+
 (defun magit-stage (&optional intent)
   "Add the change at point to the staging area.
 With a prefix argument, INTENT, and an untracked file (or files)
@@ -300,21 +316,24 @@ at point, stage the file but not its content."
                    (magit-apply--get-selection)))
            (type (magit-diff-type))
            (scope (magit-diff-scope)))
-      (pcase (list type scope
-                   (magit-apply--ignore-whitespace-p s type scope))
-        (`(untracked     ,_  ,_) (magit-stage-untracked intent))
-        (`(unstaged  region  ,_) (magit-apply-region s "--cached"))
-        (`(unstaged    hunk  ,_) (magit-apply-hunk   s "--cached"))
-        (`(unstaged   hunks  ,_) (magit-apply-hunks  s "--cached"))
-        ('(unstaged    file   t) (magit-apply-diff   s "--cached"))
-        ('(unstaged   files   t) (magit-apply-diffs  s "--cached"))
-        ('(unstaged    list   t) (magit-apply-diffs  s "--cached"))
-        ('(unstaged    file nil) (magit-stage-1 "-u" (list (oref s value))))
-        ('(unstaged   files nil) (magit-stage-1 "-u" (magit-region-values nil t)))
-        ('(unstaged    list nil) (magit-stage-modified))
-        (`(staged        ,_  ,_) (user-error "Already staged"))
-        (`(committed     ,_  ,_) (user-error "Cannot stage committed changes"))
-        (`(undefined     ,_  ,_) (user-error "Cannot stage this change")))
+      (let ((magit--incremental-stage-refresh
+             (and magit-stage-incremental-refresh
+                  (derived-mode-p 'magit-status-mode))))
+        (pcase (list type scope
+                     (magit-apply--ignore-whitespace-p s type scope))
+          (`(untracked     ,_  ,_) (magit-stage-untracked intent))
+          (`(unstaged  region  ,_) (magit-apply-region s "--cached"))
+          (`(unstaged    hunk  ,_) (magit-apply-hunk   s "--cached"))
+          (`(unstaged   hunks  ,_) (magit-apply-hunks  s "--cached"))
+          ('(unstaged    file   t) (magit-apply-diff   s "--cached"))
+          ('(unstaged   files   t) (magit-apply-diffs  s "--cached"))
+          ('(unstaged    list   t) (magit-apply-diffs  s "--cached"))
+          ('(unstaged    file nil) (magit-stage-1 "-u" (list (oref s value))))
+          ('(unstaged   files nil) (magit-stage-1 "-u" (magit-region-values nil t)))
+          ('(unstaged    list nil) (magit-stage-modified))
+          (`(staged        ,_  ,_) (user-error "Already staged"))
+          (`(committed     ,_  ,_) (user-error "Cannot stage committed changes"))
+          (`(undefined     ,_  ,_) (user-error "Cannot stage this change"))))
     (call-interactively #'magit-stage-files)))
 
 ;;;###autoload
@@ -347,7 +366,11 @@ ignored) files."
   (when (magit-anything-staged-p)
     (magit-confirm 'stage-all-changes))
   (magit-with-toplevel
-    (magit-stage-1 (if all "--all" "-u") magit-buffer-diff-files)))
+    (let ((magit--incremental-stage-refresh
+           (or magit--incremental-stage-refresh
+               (and magit-stage-incremental-refresh
+                    (derived-mode-p 'magit-status-mode)))))
+      (magit-stage-1 (if all "--all" "-u") magit-buffer-diff-files))))
 
 (defun magit-stage-1 (arg &optional files)
   (magit-run-before-change-functions files "stage")
@@ -368,6 +391,8 @@ ignored) files."
                (magit-git-repo-p file t))
           (push file repos)
         (push file plain)))
+    (when repos
+      (setq magit--incremental-stage-refresh nil))
     (magit-run-before-change-functions files "stage")
     (when plain
       (magit-run-git "add" (and intent "--intent-to-add")
@@ -422,25 +447,29 @@ ignored) files."
   (when-let ((s (magit-apply--get-selection))
              (type (magit-diff-type))
              (scope (magit-diff-scope)))
-    (pcase (list type scope
-                 (magit-apply--ignore-whitespace-p s type scope))
-      (`(untracked     ,_  ,_) (user-error "Cannot unstage untracked changes"))
-      (`(unstaged    file  ,_) (magit-unstage-intent (list (oref s value))))
-      (`(unstaged   files  ,_) (magit-unstage-intent (magit-region-values nil t)))
-      (`(unstaged      ,_  ,_) (user-error "Already unstaged"))
-      (`(staged    region  ,_) (magit-apply-region s "--reverse" "--cached"))
-      (`(staged      hunk  ,_) (magit-apply-hunk   s "--reverse" "--cached"))
-      (`(staged     hunks  ,_) (magit-apply-hunks  s "--reverse" "--cached"))
-      ('(staged      file   t) (magit-apply-diff   s "--reverse" "--cached"))
-      ('(staged     files   t) (magit-apply-diffs  s "--reverse" "--cached"))
-      ('(staged      list   t) (magit-apply-diffs  s "--reverse" "--cached"))
-      ('(staged      file nil) (magit-unstage-1 (list (oref s value))))
-      ('(staged     files nil) (magit-unstage-1 (magit-region-values nil t)))
-      ('(staged      list nil) (magit-unstage-all))
-      (`(committed     ,_  ,_) (if magit-unstage-committed
-                                   (magit-reverse-in-index)
-                                 (user-error "Cannot unstage committed changes")))
-      (`(undefined     ,_  ,_) (user-error "Cannot unstage this change")))))
+    (let ((magit--incremental-stage-refresh
+           (and magit-stage-incremental-refresh
+                (derived-mode-p 'magit-status-mode)
+                (not (eq type 'committed)))))
+      (pcase (list type scope
+                   (magit-apply--ignore-whitespace-p s type scope))
+        (`(untracked     ,_  ,_) (user-error "Cannot unstage untracked changes"))
+        (`(unstaged    file  ,_) (magit-unstage-intent (list (oref s value))))
+        (`(unstaged   files  ,_) (magit-unstage-intent (magit-region-values nil t)))
+        (`(unstaged      ,_  ,_) (user-error "Already unstaged"))
+        (`(staged    region  ,_) (magit-apply-region s "--reverse" "--cached"))
+        (`(staged      hunk  ,_) (magit-apply-hunk   s "--reverse" "--cached"))
+        (`(staged     hunks  ,_) (magit-apply-hunks  s "--reverse" "--cached"))
+        ('(staged      file   t) (magit-apply-diff   s "--reverse" "--cached"))
+        ('(staged     files   t) (magit-apply-diffs  s "--reverse" "--cached"))
+        ('(staged      list   t) (magit-apply-diffs  s "--reverse" "--cached"))
+        ('(staged      file nil) (magit-unstage-1 (list (oref s value))))
+        ('(staged     files nil) (magit-unstage-1 (magit-region-values nil t)))
+        ('(staged      list nil) (magit-unstage-all))
+        (`(committed     ,_  ,_) (if magit-unstage-committed
+                                     (magit-reverse-in-index)
+                                   (user-error "Cannot unstage committed changes")))
+        (`(undefined     ,_  ,_) (user-error "Cannot unstage this change"))))))
 
 ;;;###autoload
 (defun magit-unstage-files (files)
@@ -479,9 +508,13 @@ ignored) files."
              (or (magit-anything-unstaged-p)
                  (magit-untracked-files)))
     (magit-confirm 'unstage-all-changes))
-  (magit-run-before-change-functions nil "unstage")
-  (magit-run-git "reset" "HEAD" "--" magit-buffer-diff-files)
-  (magit-run-after-apply-functions nil "unstage"))
+  (let ((magit--incremental-stage-refresh
+         (or magit--incremental-stage-refresh
+             (and magit-stage-incremental-refresh
+                  (derived-mode-p 'magit-status-mode)))))
+    (magit-run-before-change-functions nil "unstage")
+    (magit-run-git "reset" "HEAD" "--" magit-buffer-diff-files)
+    (magit-run-after-apply-functions nil "unstage")))
 
 (defvar magit-post-unstage-hook-commands
   (list #'magit-unstage

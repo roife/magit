@@ -1042,6 +1042,7 @@ window."
 ;;; Refresh Buffers
 
 (defvar magit-inhibit-refresh nil)
+(defvar magit--incremental-stage-refresh nil)
 
 (defun magit-refresh ()
   "Refresh some buffers belonging to the current repository.
@@ -1060,7 +1061,11 @@ and `magit-unwind-refresh-hook'."
           (when magit-refresh-verbose
             (message "Refreshing magit..."))
           (magit-run-hook-with-benchmark 'magit-pre-refresh-hook)
-          (cond ((derived-mode-p 'magit-mode)
+          (cond ((and magit--incremental-stage-refresh
+                      (derived-mode-p 'magit-status-mode)
+                      (fboundp 'magit-status--refresh-file-sections-incrementally)
+                      (magit-status--refresh-file-sections-incrementally)))
+                ((derived-mode-p 'magit-mode)
                  (magit-refresh-buffer))
                 ((derived-mode-p 'tabulated-list-mode)
                  (revert-buffer)))
