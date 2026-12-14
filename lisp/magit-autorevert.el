@@ -138,6 +138,18 @@ seconds of user inactivity.  That is not desirable."
          symbol value load-file-name))
       (add-hook 'after-load-functions 'magit-auto-revert-mode--after-load))))
 
+(defvar magit--refresh-cache)
+(defvar magit--auto-revert-git-exec-cache (make-hash-table :test #'equal))
+
+(defun magit--auto-revert-git-executable-p ()
+  (let* ((exec (magit-git-executable))
+         (key (list (file-remote-p default-directory) exec exec-path))
+         (cached (gethash key magit--auto-revert-git-exec-cache 'miss)))
+    (if (not (eq cached 'miss))
+        cached
+      (puthash key (and (executable-find exec t) t)
+               magit--auto-revert-git-exec-cache))))
+
 (defun magit-turn-on-auto-revert-mode-if-desired (&optional file)
   (cond (file
          (let ((buffer (find-buffer-visiting file)))
@@ -150,11 +162,16 @@ seconds of user inactivity.  That is not desirable."
               (or auto-revert-remote-files  ; see #5422
                   (not (file-remote-p buffer-file-name)))
               (file-readable-p buffer-file-name)
+              (or (getenv "GIT_DIR")
+                  (getenv "GIT_WORK_TREE")
+                  (locate-dominating-file default-directory ".git"))
               (require 'magit-process)
-              (executable-find (magit-git-executable) t)
-              (magit-toplevel)
-              (or (not magit-auto-revert-tracked-only)
-                  (magit-file-tracked-p buffer-file-name)))
+              (magit--auto-revert-git-executable-p)
+              (let ((magit--refresh-cache (or magit--refresh-cache
+                                              (list (cons 0 0)))))
+                (and (magit-toplevel)
+                     (or (not magit-auto-revert-tracked-only)
+                         (magit-file-tracked-p buffer-file-name)))))
          (auto-revert-mode 1))))
 
 ;;;###autoload
@@ -216,6 +233,11 @@ Also, you should not use `after-init-hook' to disable this mode.
 
 \(fn &optional ARG)")
 
+(defvar magit-auto-revert-toplevel nil)
+
+(defvar magit-auto-revert-counter 1
+  "Incremented each time `auto-revert-buffers' is called.")
+
 ;;;###autoload
 (defun magit-auto-revert-buffers ()
   (when (and magit-auto-revert-immediately
@@ -224,12 +246,19 @@ Also, you should not use `after-init-hook' to disable this mode.
     (let ((auto-revert-buffer-list-filter
            (or auto-revert-buffer-list-filter
                #'magit-auto-revert-repository-buffer-p)))
-      (auto-revert-buffers))))
-
-(defvar magit-auto-revert-toplevel nil)
-
-(defvar magit-auto-revert-counter 1
-  "Incremented each time `auto-revert-buffers' is called.")
+      (if (and global-auto-revert-mode
+               auto-revert-buffer-list-filter
+               (fboundp 'auto-revert-buffer))
+          (save-match-data
+            (incf magit-auto-revert-counter)
+            (let ((bufs (seq-filter auto-revert-buffer-list-filter
+                                    (buffer-list))))
+              (while (and bufs
+                          (not (and (bound-and-true-p
+                                     auto-revert-stop-on-user-input)
+                                    (input-pending-p))))
+                (auto-revert-buffer (pop bufs)))))
+        (auto-revert-buffers)))))
 
 (defun magit-auto-revert-buffer-p (buffer)
   "Return non-nil if BUFFER visits a file inside the current repository.
@@ -247,17 +276,28 @@ defaults to nil) for any BUFFER."
                (= (cdr magit-auto-revert-toplevel)
                   magit-auto-revert-counter))
     (require 'magit-process)
-    (setq magit-auto-revert-toplevel
-          (cons (or (magit-toplevel) 'no-repo)
-                magit-auto-revert-counter)))
-  (let ((top (car magit-auto-revert-toplevel)))
-    (if (eq top 'no-repo)
+    (let* ((top (magit-toplevel))
+           (entry (if top
+                      (list top
+                            (file-remote-p top)
+                            (file-name-as-directory (file-truename top)))
+                    'no-repo)))
+      (setq magit-auto-revert-toplevel
+            (cons entry magit-auto-revert-counter))))
+  (let ((entry (car magit-auto-revert-toplevel)))
+    (if (eq entry 'no-repo)
         fallback
-      (let ((dir (buffer-local-value 'default-directory buffer)))
-        (and (equal (file-remote-p dir)
-                    (file-remote-p top))
+      (pcase-let ((`(,top ,remote ,true-top) entry)
+                  (dir (buffer-local-value 'default-directory buffer)))
+        (and dir
+             (or (buffer-file-name buffer)
+                 global-auto-revert-non-file-buffers
+                 (buffer-local-value 'auto-revert-mode buffer))
+             (equal (file-remote-p dir) remote)
              ;; ^ `tramp-handle-file-in-directory-p' lacks this optimization.
-             (file-in-directory-p dir top))))))
+             (or (string-prefix-p top dir)
+                 (string-prefix-p true-top dir)
+                 (file-in-directory-p dir top)))))))
 
 (define-advice auto-revert-buffers (:around (fn) buffer-list-filter)
   (incf magit-auto-revert-counter)
