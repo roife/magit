@@ -1181,6 +1181,7 @@ Type \\[magit-reset] to reset `HEAD' to the commit at point.
       (setq args (remove "--graph" args)))
     (setq args (magit-log--maybe-drop-color-graph args limit))
     (when-let* ((limit limit)
+                (_(member "--graph" args))
                 (limit (* 2 limit)) ; increase odds for complete graph
                 (count (and (length= revs 1)
                             (> limit 1024) ; otherwise it's fast enough
@@ -1192,8 +1193,21 @@ Type \\[magit-reset] to reset `HEAD' to the commit at point.
                                     (seq-some (##string-prefix-p % arg)
                                               magit-log-disable-graph-hack-args))
                                   args))
-                            (magit-git-string "rev-list" "--count"
-                                              "--first-parent" args revs))))
+                            (let ((rl-args
+                                   (seq-remove
+                                    (lambda (a)
+                                      (or (member a '("--graph" "--stat"
+                                                      "--patch" "-p" "++header"
+                                                      "--follow" "--show-signature"))
+                                          (string-prefix-p "--decorate" a)
+                                          (string-prefix-p "--color" a)
+                                          (string-prefix-p "-n" a)
+                                          (string-prefix-p "--max-count" a)))
+                                    args)))
+                              (magit-git-string
+                               "rev-list" "--count" "--first-parent"
+                               (format "--max-count=%d" limit)
+                               rl-args revs)))))
       (setq revs (if (< (string-to-number count) limit)
                      revs
                    (format "%s~%s..%s" revs limit revs))))
@@ -1629,7 +1643,9 @@ See also info node `(magit)Section Movement'."
 
 (defun magit--maybe-update-revision-buffer ()
   (when-let* ((commit (magit-section-value-if 'commit))
-              (buffer (magit-get-mode-buffer 'magit-revision-mode nil t)))
+              (buffer (magit-get-mode-buffer 'magit-revision-mode nil t))
+              (_(not (equal (buffer-local-value 'magit-buffer-revision buffer)
+                            commit))))
     (if magit--update-revision-buffer
         (setq magit--update-revision-buffer (list commit buffer))
       (setq magit--update-revision-buffer (list commit buffer))
@@ -1640,7 +1656,10 @@ See also info node `(magit)Section Movement'."
          (lambda ()
            (pcase-let ((`(,rev ,buf) magit--update-revision-buffer))
              (setq magit--update-revision-buffer nil)
-             (when (buffer-live-p buf)
+             (when (and (buffer-live-p buf)
+                        (not (equal (buffer-local-value
+                                     'magit-buffer-revision buf)
+                                    rev)))
                (let ((magit-display-buffer-noselect t))
                  (apply #'magit-show-commit rev args))))
            (setq magit--update-revision-buffer nil)))))))
@@ -1841,6 +1860,10 @@ Type \\[magit-log-select-quit] to abort without selecting a commit."
      (if initial
          (magit-log-goto-commit-section initial)
        (while-let* ((rev (magit-section-value-if 'commit))
+                    (_(save-excursion
+                        (goto-char (pos-bol))
+                        (re-search-forward
+                         "\\(?:squash\\|fixup\\|amend\\)!" (pos-eol) t)))
                     (_(string-match-p "\\`\\(squash!\\|fixup!\\|amend!\\)"
                                       (magit-rev-format "%s" rev)))
                     (section (magit-current-section))

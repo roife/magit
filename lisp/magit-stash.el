@@ -379,7 +379,6 @@ When the region is active offer to drop all contained stashes."
                    (list stash)))
     (message "Deleted refs/%s (was %s)" stash
              (magit-rev-parse "--short" stash))
-    (magit-call-git "rev-parse" stash)
     (magit-call-git "stash" "drop" stash))
   (magit-refresh))
 
@@ -425,32 +424,37 @@ Then apply STASH, dropping it if it applies cleanly."
 
 (defun magit-stash-save (message index worktree untracked
                                  &optional refresh keep noerror ref)
-  (if (or (and index     (magit-staged-files t))
-          (and worktree  (magit-unstaged-files t))
-          (and untracked (magit-untracked-files (eq untracked 'all))))
-      (magit-with-toplevel
-        (magit-stash-store message (or ref "refs/stash")
-                           (magit-stash-create message index worktree untracked))
-        (if (eq keep 'worktree)
-            (with-temp-buffer
-              (magit-git-insert "diff" "--cached" "--no-ext-diff")
-              (magit-run-git-with-input
-               "apply" "--reverse" "--cached" "--ignore-space-change" "-")
-              (magit-run-git-with-input
-               "apply" "--reverse" "--ignore-space-change" "-"))
-          (unless (eq keep t)
-            (if (eq keep 'index)
-                (magit-call-git "checkout" "--" ".")
-              (magit-call-git "reset" "--hard" "HEAD" "--"))
-            (when untracked
-              (magit-call-git "clean" "--force" "-d"
-                              (and (eq untracked 'all) "-x")))))
-        (when refresh
-          (magit-refresh)))
-    (unless noerror
-      (user-error "No %s changes to save" (cond ((not index)  "unstaged")
-                                                ((not worktree) "staged")
-                                                ("local"))))))
+  (let ((untracked-files nil))
+    (if (or (and index     (magit-staged-files t))
+            (and worktree  (magit-unstaged-files t))
+            (and untracked
+                 (setq untracked-files
+                       (magit-untracked-files (eq untracked 'all)))))
+        (magit-with-toplevel
+          (magit-stash-store message (or ref "refs/stash")
+                             (magit-stash-create
+                              message index worktree
+                              (or untracked-files untracked)))
+          (if (eq keep 'worktree)
+              (with-temp-buffer
+                (magit-git-insert "diff" "--cached" "--no-ext-diff")
+                (magit-run-git-with-input
+                 "apply" "--reverse" "--cached" "--ignore-space-change" "-")
+                (magit-run-git-with-input
+                 "apply" "--reverse" "--ignore-space-change" "-"))
+            (unless (eq keep t)
+              (if (eq keep 'index)
+                  (magit-call-git "checkout" "--" ".")
+                (magit-call-git "reset" "--hard" "HEAD" "--"))
+              (when untracked
+                (magit-call-git "clean" "--force" "-d"
+                                (and (eq untracked 'all) "-x")))))
+          (when refresh
+            (magit-refresh)))
+      (unless noerror
+        (user-error "No %s changes to save" (cond ((not index)  "unstaged")
+                                                  ((not worktree) "staged")
+                                                  ("local")))))))
 
 (defun magit-stash-store (message ref rev)
   (magit-update-ref ref message rev))
@@ -469,7 +473,9 @@ Then apply STASH, dropping it if it applies cleanly."
     (or (setq index (magit-commit-tree (concat "index on " summary) nil head))
         (error "Cannot save the current index state"))
     (and untracked
-         (setq untracked (magit-untracked-files (eq untracked 'all)))
+         (setq untracked (if (listp untracked)
+                             untracked
+                           (magit-untracked-files (eq untracked 'all))))
          (setq untracked (magit-with-temp-index nil nil
                            (or (and (magit-update-files untracked)
                                     (magit-commit-tree

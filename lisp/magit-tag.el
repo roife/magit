@@ -172,7 +172,7 @@ that is not the case, propose a message using a reasonable format."
     (save-match-data
       (pcase-let*
           ((args (magit-tag-arguments))
-           (`(,pver ,ptag ,pmsg) (car (magit--list-releases)))
+           (`(,pver ,ptag ,pmsg) (car (magit--list-releases t)))
            (msg (magit-rev-format "%s"))
            (ver (and (string-match magit-release-commit-regexp msg)
                      (match-str 1 msg)))
@@ -218,30 +218,52 @@ that is not the case, propose a message using a reasonable format."
        (magit-process-sentinel process event)
        (magit-refs-setup-buffer "HEAD" (magit-show-refs-arguments))))))
 
-(defun magit--list-releases ()
+(defun magit--list-releases (&optional latest-only)
   "Return a list of releases.
 The list is ordered, beginning with the highest release.
 Each release element has the form (VERSION TAG MESSAGE).
 `magit-release-tag-regexp' is used to determine whether
-a tag qualifies as a release tag."
+a tag qualifies as a release tag.
+When optional LATEST-ONLY is non-nil, only return a single-element
+list containing the highest release without decompressing all tags."
   (save-match-data
-    (mapcar
-     #'cdr
-     (compat-call
-      sort (seq-keep
-            (lambda (line)
-              (and-let*
-                  ((_(string-match " +" line))
-                   (tag (substring line 0 (match-beginning 0)))
-                   (msg (substring line (match-end 0)))
-                   (_(string-match magit-release-tag-regexp tag))
-                   (ver (match-str 2 tag))
-                   (version-regexp-alist magit-tag-version-regexp-alist))
-                (list (version-to-list ver) ver tag msg)))
-            ;; Cannot rely on "--sort=-version:refname" because
-            ;; that gets confused if the version prefix has changed.
-            (magit-git-lines "tag" "-n"))
-      :lessp #'version-list-< :reverse t :key #'car))))
+    (if latest-only
+        (let ((version-regexp-alist magit-tag-version-regexp-alist)
+              best-vlist best-ver best-tag)
+          (dolist (tag (magit-git-lines "for-each-ref"
+                                        "--format=%(refname:short)"
+                                        "refs/tags"))
+            (when (string-match magit-release-tag-regexp tag)
+              (let* ((ver (match-str 2 tag))
+                     (vlist (version-to-list ver)))
+                (when (or (not best-vlist)
+                          (version-list-< best-vlist vlist))
+                  (setq best-vlist vlist
+                        best-ver   ver
+                        best-tag   tag)))))
+          (when best-tag
+            (let* ((line (magit-git-string "tag" "-n1" best-tag))
+                   (msg (if (and line (string-match " +" line))
+                            (substring line (match-end 0))
+                          "")))
+              (list (list best-ver best-tag msg)))))
+      (mapcar
+       #'cdr
+       (compat-call
+        sort (seq-keep
+              (lambda (line)
+                (and-let*
+                    ((_(string-match " +" line))
+                     (tag (substring line 0 (match-beginning 0)))
+                     (msg (substring line (match-end 0)))
+                     (_(string-match magit-release-tag-regexp tag))
+                     (ver (match-str 2 tag))
+                     (version-regexp-alist magit-tag-version-regexp-alist))
+                  (list (version-to-list ver) ver tag msg)))
+              ;; Cannot rely on "--sort=-version:refname" because
+              ;; that gets confused if the version prefix has changed.
+              (magit-git-lines "tag" "-n"))
+        :lessp #'version-list-< :reverse t :key #'car)))))
 
 ;;; _
 (provide 'magit-tag)

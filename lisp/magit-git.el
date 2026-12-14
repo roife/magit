@@ -1768,8 +1768,10 @@ Optional ARGS are additional argument to \"git merge-base\"."
 More precisely return t if `user.name' is equal to the author
 name of REV and/or `user.email' is equal to the author email
 of REV."
-  (or (equal (magit-get "user.name")  (magit-rev-format "%an" rev))
-      (equal (magit-get "user.email") (magit-rev-format "%ae" rev))))
+  (when-let* ((line (magit-rev-format "%an%x00%ae" rev))
+              (sep (string-search "\0" line)))
+    (or (equal (magit-get "user.name")  (substring line 0 sep))
+        (equal (magit-get "user.email") (substring line (1+ sep))))))
 
 (defun magit-rev-name (rev &optional pattern not-anchored)
   "Return a symbolic name for REV using `git-name-rev'.
@@ -2010,16 +2012,32 @@ Return nil if no branch can be found in the `HEAD' reflog,
 which is different from the current branch and still exists.
 The amount of time spent searching is limited by
 `magit-get-previous-branch-timeout'."
-  (let ((t0 (float-time))
-        (current (magit-get-current-branch))
-        (i 1) prev)
-    (while (cond ((> (- (float-time) t0) magit-get-previous-branch-timeout)
-                  (setq prev nil))
-                 ((setq prev (magit-rev-verify (format "@{-%d}" i)))
-                  (or (not (setq prev (magit-rev-branch prev)))
-                      (equal prev current))))
-      (incf i))
-    prev))
+  (let* ((current (magit-get-current-branch))
+         (locals (let ((ht (make-hash-table :test #'equal)))
+                   (dolist (b (magit-list-local-branch-names))
+                     (puthash b t ht))
+                   ht))
+         (found
+          (catch 'found
+            (dolist (msg (magit-git-lines
+                          "log" "-g" "--grep-reflog=^checkout: moving from "
+                          "--format=%gs" "-n50" "HEAD"))
+              (when (string-match "\\`checkout: moving from \\([^ ]+\\) to " msg)
+                (let ((cand (match-str 1 msg)))
+                  (when (and (not (equal cand current))
+                             (gethash cand locals))
+                    (throw 'found cand)))))
+            nil)))
+    (or found
+        (let ((t0 (float-time))
+              (i 1) prev)
+          (while (cond ((> (- (float-time) t0) magit-get-previous-branch-timeout)
+                        (setq prev nil))
+                       ((setq prev (magit-rev-verify (format "@{-%d}" i)))
+                        (or (not (setq prev (magit-rev-branch prev)))
+                            (equal prev current))))
+            (incf i))
+          prev))))
 
 (defun magit--set-default-branch (newname oldname)
   (let ((remote (or (magit-primary-remote)
@@ -2382,19 +2400,27 @@ Optional ARGS are additional arguments passed to \"git branch\"."
 
 (defun magit-list-unmerged-to-upstream-branches ()
   "Return list of branches not merged into their respective upstreams."
-  (seq-filter (##and-let ((upstream (magit-get-upstream-branch %)))
-                (member % (magit-list-unmerged-branches upstream)))
-              (magit-list-local-branch-names)))
+  (seq-keep (lambda (line)
+              (pcase-let ((`(,branch ,upstream ,track)
+                           (split-string line "\0")))
+                (and (not (equal upstream ""))
+                     (member track '(">" "<>"))
+                     branch)))
+            (magit-git-lines
+             "for-each-ref" "refs/heads"
+             "--format=%(refname:short)%00%(upstream)%00%(upstream:trackshort)")))
 
 (defun magit-list-branches-pointing-at (rev)
   "Return list of branches pointing at REV."
-  (let ((re (format "\\`%s refs/\\(heads\\|remotes\\)/\\(.*\\)\\'"
-                    (magit-rev-verify rev))))
-    (seq-keep (##and (string-match re %)
-                     (let ((name (match-str 2 %)))
-                       (and (not (string-suffix-p "HEAD" name))
-                            name)))
-              (magit-git-lines "show-ref"))))
+  (seq-keep (lambda (line)
+              (when (and (> (length line) 0)
+                         (= (aref line 0) ?\0))
+                (let ((name (substring line 1)))
+                  (and (not (string-suffix-p "HEAD" name))
+                       name))))
+            (magit-git-lines "for-each-ref" "--points-at" rev
+                             "--format=%(symref)%00%(refname:short)"
+                             "refs/heads" "refs/remotes")))
 
 (defun magit-list-refnames (&optional namespaces include-special)
   (nconc (magit-list-refs namespaces "%(refname:short)")
@@ -3074,9 +3100,9 @@ If either revision cannot be dereferenced as a commit, signal an error."
              (or (and (>= (length string) 7)
                       (string-match-p "[a-z]" string)
                       (magit-commit-oid string t))
-                 (and (magit-ref-p string)
-                      (member (get-text-property (point) 'face)
-                              magit-revision-faces)))
+                 (and (member (get-text-property (point) 'face)
+                              magit-revision-faces)
+                      (magit-ref-p string)))
              string)))))
 
 (put 'git-revision-range 'thing-at-point #'magit-thingatpt--git-revision-range)
