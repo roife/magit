@@ -247,7 +247,7 @@ Then show the status buffer for the new repository."
     (setq directory (file-name-as-directory (expand-file-name directory)))
     (when (file-exists-p directory)
       (if (file-directory-p directory)
-          (when (length> (directory-files directory) 2)
+          (when (length> (directory-files directory nil nil t 3) 2)
             (let ((name (magit-clone--url-to-name repository)))
               (unless (and name
                            (setq directory (file-name-as-directory
@@ -272,7 +272,7 @@ Then show the status buffer for the new repository."
              (when set-push-default
                (setf (magit-get "remote.pushDefault") remote))
              (unless magit-clone-set-remote-head
-               (magit-remote-unset-head remote))))
+               (magit-call-git "remote" "set-head" remote "--delete"))))
          (when (and sparse checkout)
            (let ((default-directory directory))
              (magit-call-git "sparse-checkout" "init" "--cone")

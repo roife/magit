@@ -69,7 +69,9 @@
 (require 'magit-repos)
 (require 'git-commit)
 
-(require 'epa) ;used in magit-read-gpg-{secret,signing}-key
+(eval-when-compile (require 'epa)) ;loaded lazily in magit-read-gpg-secret-key
+(declare-function epg-decode-dn "epg" (alist))
+(declare-function epg-list-keys "epg" (context &optional name mode))
 (require 'with-editor)
 
 ;;; Options

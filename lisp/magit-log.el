@@ -1430,6 +1430,7 @@ Do not add this to a hook variable."
   (when (eq style 'cherry)
     (reverse-region (point-min) (point-max)))
   (let ((magit-log-count 0)
+        (magit--age-now (float-time))
         (abbrev-cell (list nil))
         (cherry-margin
          (when (and (eq style 'cherry)
@@ -1631,11 +1632,14 @@ Do not add this to a hook variable."
   t)
 
 (defun magit-log--wash-summary (summary)
-  (with-temp-buffer
-    (save-excursion (insert summary))
-    (run-hook-wrapped 'magit-log-wash-summary-hook
-                      (lambda (fn) (prog1 nil (save-excursion (funcall fn)))))
-    (buffer-string)))
+  (if (not magit-log-wash-summary-hook)
+      summary
+    (with-current-buffer (get-buffer-create " *magit-wash-summary*" t)
+      (erase-buffer)
+      (save-excursion (insert summary))
+      (run-hook-wrapped 'magit-log-wash-summary-hook
+                        (lambda (fn) (prog1 nil (save-excursion (funcall fn)))))
+      (buffer-string))))
 
 (defun magit-log-maybe-show-more-commits (section)
   "When point is at the end of a log buffer, insert more commits.
@@ -1751,9 +1755,11 @@ The shortstat style is experimental and rather slow."
 
 (defun magit-log-format-margin (rev author date)
   (when (magit--right-margin-option)
-    (if magit-log-margin-show-shortstat
-        (magit-log-format-shortstat-margin rev)
-      (magit-log-format-author-margin author date))))
+    (if (not (magit--right-margin-active))
+        (setq magit--right-margin-delayed t)
+      (if magit-log-margin-show-shortstat
+          (magit-log-format-shortstat-margin rev)
+        (magit-log-format-author-margin author date)))))
 
 (defun magit-log-format-author-margin (author date)
   (pcase-let ((`(,_ ,style ,width ,details ,details-width)

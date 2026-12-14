@@ -4179,9 +4179,41 @@ If `magit-diff-visit-previous-blob' is nil, then always return nil."
             "^--- \\(.+\\)" (oref section value) header t t 1)))))
 
 (defun magit-diff-hunk-region-header (section)
-  (let ((patch (magit-diff-hunk-region-patch section)))
-    (string-match "\n" patch)
-    (substring patch 0 (1- (match-end 0)))))
+  (if (oref section combined)
+      (let ((patch (magit-diff-hunk-region-patch section)))
+        (string-match "\n" patch)
+        (substring patch 0 (1- (match-end 0))))
+    (let ((sbeg (oref section start))
+          (send (oref section end))
+          (rbeg (magit-diff-hunk-region-beginning))
+          (rend (region-end))
+          (from-count 0)
+          (to-count 0)
+          header)
+      (save-excursion
+        (goto-char sbeg)
+        (setq header (buffer-substring-no-properties sbeg (pos-eol)))
+        (forward-line)
+        (while (< (point) send)
+          (pcase (char-after)
+            (?\s (incf from-count)
+                 (incf to-count))
+            (?-  (incf from-count)
+                 (unless (and (>= (point) rbeg) (<= (point) rend))
+                   (incf to-count)))
+            (?+  (when (and (>= (point) rbeg) (<= (point) rend))
+                   (incf to-count))))
+          (forward-line)))
+      (if (string-match
+           "\\`@@ -\\([0-9]+\\)\\(?:,[0-9]+\\)? \\+\\([0-9]+\\)\\(?:,[0-9]+\\)? @@\\(.*\\)\\'"
+           header)
+          (format "@@ -%s,%d +%s,%d @@%s"
+                  (match-str 1 header) from-count
+                  (match-str 2 header) to-count
+                  (match-str 3 header))
+        (let ((patch (magit-diff-hunk-region-patch section)))
+          (string-match "\n" patch)
+          (substring patch 0 (1- (match-end 0))))))))
 
 (defun magit-diff-hunk-region-patch (section &optional args)
   (let ((op (if (member "--reverse" args) "+" "-"))

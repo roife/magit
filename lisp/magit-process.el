@@ -547,6 +547,8 @@ eol conversion."
         (default-process-coding-system (magit--process-coding-system)))
     (apply #'process-file process infile buffer display args)))
 
+(defvar magit--githook-directory-w32-cache nil)
+
 (defun magit-process-environment ()
   "Prepend `magit-git-environment' to `process-environment'.
 
@@ -570,8 +572,17 @@ and glob incompatibilities."
                (concat "PATH="
                        ;; Inspired by code setting magit-git-executable.
                        (or (and (eq system-type 'windows-nt)
-                                (car (magit--early-process-lines
-                                      "cygpath" "-w" magit-githook-directory)))
+                                (if (equal (car magit--githook-directory-w32-cache)
+                                           magit-githook-directory)
+                                    (cdr magit--githook-directory-w32-cache)
+                                  (let ((converted
+                                         (car (magit--early-process-lines
+                                               "cygpath" "-w"
+                                               magit-githook-directory))))
+                                    (setq magit--githook-directory-w32-cache
+                                          (cons magit-githook-directory
+                                                converted))
+                                    converted)))
                            magit-githook-directory)
                        path-separator
                        (getenv "PATH"))))
@@ -606,10 +617,9 @@ flattened before use."
     ((file-remote-p default-directory)
      ;; We lack `process-file-region', so fall back to asynch +
      ;; waiting in remote case.
-     (magit-start-git (current-buffer) args)
-     (while (and magit-this-process
-                 (eq (process-status magit-this-process) 'run))
-       (sleep-for 0.005)))
+     (let ((proc (magit-start-git (current-buffer) args)))
+       (while (and proc (eq (process-status proc) 'run))
+         (accept-process-output proc 0.05))))
     (t
      (run-hooks 'magit-pre-call-git-hook)
      (pcase-let* ((process-environment (magit-process-environment))
@@ -916,22 +926,23 @@ Magit status buffer."
   "Special sentinel used by `magit-run-git-sequencer'."
   (when (memq (process-status process) '(exit signal))
     (magit-process-sentinel process event)
-    (when-let* ((process-buf (process-buffer process))
-                (_(buffer-live-p process-buf))
-                (status-buf (with-current-buffer process-buf
-                              (magit-get-mode-buffer 'magit-status-mode))))
-      (with-current-buffer status-buf
-        (when-let
-            ((section
-              (magit-get-section
-               `((commit . ,(magit-rev-parse "HEAD"))
-                 (,(pcase-let ((`(,cmd . ,args) (process-command process)))
-                     (pcase (cadr (magit-process-git-arguments--split cmd args))
-                       ((or "rebase" "am") 'rebase-sequence)
-                       ((or "cherry-pick" "revert") 'sequence))))
-                 (status)))))
-          (goto-char (oref section start))
-          (magit-section-update-highlight))))))
+    (let ((magit--refresh-cache (or magit--refresh-cache (list (cons 0 0)))))
+      (when-let* ((process-buf (process-buffer process))
+                  (_(buffer-live-p process-buf))
+                  (status-buf (with-current-buffer process-buf
+                                (magit-get-mode-buffer 'magit-status-mode))))
+        (with-current-buffer status-buf
+          (when-let
+              ((section
+                (magit-get-section
+                 `((commit . ,(magit-rev-parse "HEAD"))
+                   (,(pcase-let ((`(,cmd . ,args) (process-command process)))
+                       (pcase (cadr (magit-process-git-arguments--split cmd args))
+                         ((or "rebase" "am") 'rebase-sequence)
+                         ((or "cherry-pick" "revert") 'sequence))))
+                   (status)))))
+            (goto-char (oref section start))
+            (magit-section-update-highlight)))))))
 
 (defun magit-process-filter (proc string)
   "Default filter used by `magit-start-process'."
@@ -946,8 +957,10 @@ Magit status buffer."
       (setq string (magit-process-remove-bogus-errors string))
       (when (eq magit-process-apply-ansi-colors 'filter)
         (setq string (ansi-color-apply string)))
-      (insert (propertize string 'magit-section
-                          (process-get proc 'section)))
+      (let ((beg (point)))
+        (insert string)
+        (put-text-property beg (point) 'magit-section
+                           (process-get proc 'section)))
       (set-marker (process-mark proc) (point))
       ;; Make sure prompts are matched after removing ^M.
       (magit-process-yes-or-no-prompt proc string)
@@ -979,14 +992,17 @@ PARENT is used as the parent of the returned keymap."
      ,@body))
 
 (defun magit-process-remove-bogus-errors (str)
-  (save-match-data
-    (when (string-match "^\\(\\*ERROR\\*: \\)Canceled by user" str)
-      (setq str (replace-match "" nil nil str 1)))
-    (when (string-match "^error: There was a problem with the editor.*\n" str)
-      (setq str (replace-match "" nil nil str)))
-    (when (string-match
-           "^Please supply the message using either -m or -F option\\.\n" str)
-      (setq str (replace-match "" nil nil str))))
+  (when (or (string-search "Canceled by user" str)
+            (string-search "There was a problem with the editor" str)
+            (string-search "Please supply the message" str))
+    (save-match-data
+      (when (string-match "^\\(\\*ERROR\\*: \\)Canceled by user" str)
+        (setq str (replace-match "" nil nil str 1)))
+      (when (string-match "^error: There was a problem with the editor.*\n" str)
+        (setq str (replace-match "" nil nil str)))
+      (when (string-match
+             "^Please supply the message using either -m or -F option\\.\n" str)
+        (setq str (replace-match "" nil nil str)))))
   str)
 
 (defun magit-process-yes-or-no-prompt (process string)
@@ -1356,8 +1372,7 @@ return.  If that is nil, or PROCESS-BUF is no longer alive, return nil."
              (delete-char -1)
              (oset section content nil)))
           ((and (= exit-code 0)
-                (not (seq-some (##eq (window-buffer %) buffer)
-                               (window-list))))
+                (not (get-buffer-window buffer)))
            (magit-section-hide section)))))
 
 (defun magit-process-display-buffer (process)

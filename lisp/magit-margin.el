@@ -159,13 +159,15 @@ does not carry to other options."
 (defun magit-set-window-margins (&optional window)
   (when (or window (setq window (get-buffer-window)))
     (with-selected-window window
-      (set-window-margins
-       nil
-       (if (characterp (car (magit-section-visibility-indicator)))
-           1
-         (car (window-margins)))
-       (and (magit--right-margin-active)
-            (nth 2 magit--right-margin-config))))))
+      (let* ((cur (window-margins))
+             (left (if (characterp (car (magit-section-visibility-indicator)))
+                       1
+                     (car cur)))
+             (right (and (magit--right-margin-active)
+                         (nth 2 magit--right-margin-config))))
+        (unless (and (equal left (car cur))
+                     (equal right (cdr cur)))
+          (set-window-margins nil left right))))))
 
 (cl-defun magit-make-margin-overlay (&optional string (previous-line nil sline))
   "Display STRING in the margin of the previous (or current) line.
@@ -173,15 +175,18 @@ If point is at the beginning of a line, set the margin string for
 the previous line, otherwise for the current line.  Semi-obsolete
 optional PREVIOUS-LINE can be used to explicitly specify which
 line is affected."
-  (save-excursion
-    (forward-line (if (if sline previous-line (bolp)) -1 0))
-    ;; Don't put the overlay on the complete line to work around #1880.
-    (let ((o (make-overlay (1+ (point)) (pos-eol) nil t)))
-      (overlay-put o 'evaporate t)
-      (overlay-put o 'before-string
-                   (propertize "o" 'display
-                               (list (list 'margin 'right-margin)
-                                     (or string " ")))))))
+  (if (and (magit--right-margin-option)
+           (not (magit--right-margin-active)))
+      (setq magit--right-margin-delayed t)
+    (save-excursion
+      (forward-line (if (if sline previous-line (bolp)) -1 0))
+      ;; Don't put the overlay on the complete line to work around #1880.
+      (let ((o (make-overlay (1+ (point)) (pos-eol) nil t)))
+        (overlay-put o 'evaporate t)
+        (overlay-put o 'before-string
+                     (propertize "o" 'display
+                                 (list (list 'margin 'right-margin)
+                                       (or string " "))))))))
 
 (defvar magit-margin-overlay-conditions
   '( unpulled unpushed recent stashes local cherries
@@ -240,8 +245,10 @@ units for a language other than English.  It is not defined
 as an option, because most other parts of Magit are always in
 English.")
 
+(defvar magit--age-now nil)
+
 (defun magit--age (date &optional abbreviate)
-  (named-let calc ((age (abs (- (float-time)
+  (named-let calc ((age (abs (- (or magit--age-now (float-time))
                                 (if (stringp date)
                                     (string-to-number date)
                                   date))))

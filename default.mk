@@ -142,51 +142,65 @@ endif
 
 ELPA_DIR ?= $(USER_EMACS_DIR)/elpa
 
-COMPAT_DIR ?= $(shell \
-  find -L $(ELPA_DIR) -maxdepth 1 -regex '.*/compat-[.0-9]*' 2> /dev/null | \
-  sort | tail -n 1)
+ifndef COMPAT_DIR
+  COMPAT_DIR := $(shell \
+    find -L $(ELPA_DIR) -maxdepth 1 -regex '.*/compat-[.0-9]*' 2> /dev/null | \
+    sort | tail -n 1)
+endif
 ifeq "$(COMPAT_DIR)" ""
   COMPAT_DIR = $(TOP)../compat
 endif
 
-COND_LET_DIR ?= $(shell \
-  find -L $(ELPA_DIR) -maxdepth 1 -regex '.*/cond-let-[.0-9]*' 2> /dev/null | \
-  sort | tail -n 1)
+ifndef COND_LET_DIR
+  COND_LET_DIR := $(shell \
+    find -L $(ELPA_DIR) -maxdepth 1 -regex '.*/cond-let-[.0-9]*' 2> /dev/null | \
+    sort | tail -n 1)
+endif
 ifeq "$(COND_LET_DIR)" ""
   COND_LET_DIR = $(TOP)../cond-let
 endif
 
-LLAMA_DIR ?= $(shell \
-  find -L $(ELPA_DIR) -maxdepth 1 -regex '.*/llama-[.0-9]*' 2> /dev/null | \
-  sort | tail -n 1)
+ifndef LLAMA_DIR
+  LLAMA_DIR := $(shell \
+    find -L $(ELPA_DIR) -maxdepth 1 -regex '.*/llama-[.0-9]*' 2> /dev/null | \
+    sort | tail -n 1)
+endif
 ifeq "$(LLAMA_DIR)" ""
   LLAMA_DIR = $(TOP)../llama
 endif
 
-SEQ_DIR ?= $(shell \
-  find -L $(ELPA_DIR) -maxdepth 1 -regex '.*/seq-[.0-9]*' 2> /dev/null | \
-  sort | tail -n 1)
+ifndef SEQ_DIR
+  SEQ_DIR := $(shell \
+    find -L $(ELPA_DIR) -maxdepth 1 -regex '.*/seq-[.0-9]*' 2> /dev/null | \
+    sort | tail -n 1)
+endif
 ifeq "$(SEQ_DIR)" ""
   SEQ_DIR = $(TOP)../seq
 endif
 
-TRANSIENT_DIR ?= $(shell \
-  find -L $(ELPA_DIR) -maxdepth 1 -regex '.*/transient-[.0-9]*' 2> /dev/null | \
-  sort | tail -n 1)
+ifndef TRANSIENT_DIR
+  TRANSIENT_DIR := $(shell \
+    find -L $(ELPA_DIR) -maxdepth 1 -regex '.*/transient-[.0-9]*' 2> /dev/null | \
+    sort | tail -n 1)
+endif
 ifeq "$(TRANSIENT_DIR)" ""
   TRANSIENT_DIR = $(TOP)../transient/lisp
 endif
 
-WITH_EDITOR_DIR ?= $(shell \
-  find -L $(ELPA_DIR) -maxdepth 1 -regex '.*/with-editor-[.0-9]*' 2> /dev/null | \
-  sort | tail -n 1)
+ifndef WITH_EDITOR_DIR
+  WITH_EDITOR_DIR := $(shell \
+    find -L $(ELPA_DIR) -maxdepth 1 -regex '.*/with-editor-[.0-9]*' 2> /dev/null | \
+    sort | tail -n 1)
+endif
 ifeq "$(WITH_EDITOR_DIR)" ""
   WITH_EDITOR_DIR = $(TOP)../with-editor/lisp
 endif
 
-MAGIT_SECTION_DIR ?= $(shell \
-  find -L $(ELPA_DIR) -maxdepth 1 -regex '.*/magit-section-[.0-9]*' 2> /dev/null | \
-  sort | tail -n 1)
+ifndef MAGIT_SECTION_DIR
+  MAGIT_SECTION_DIR := $(shell \
+    find -L $(ELPA_DIR) -maxdepth 1 -regex '.*/magit-section-[.0-9]*' 2> /dev/null | \
+    sort | tail -n 1)
+endif
 
 SYSTYPE := $(shell $(EMACS) -Q --batch --eval "(princ system-type)")
 ifeq ($(SYSTYPE), windows-nt)

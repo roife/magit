@@ -676,12 +676,13 @@ third-party completion frameworks."
        (input nil)
        (split-string (symbol-function #'split-string))
        ((symbol-function #'split-string)
-        (lambda (string &optional separators omit-nulls trim)
-          (when (and no-split
-                     (equal separators crm-separator)
-                     (equal omit-nulls t))
-            (setq input string))
-          (funcall split-string string separators omit-nulls trim)))
+        (if no-split
+            (lambda (string &optional separators omit-nulls trim)
+              (when (and (equal separators crm-separator)
+                         (equal omit-nulls t))
+                (setq input string))
+              (funcall split-string string separators omit-nulls trim))
+          split-string))
        ;; Add the default to the table if absent, which is necessary
        ;; because we don't add it to the prompt for some frameworks.
        (table (if (and def
@@ -1023,13 +1024,19 @@ If PROPS is nil, remove all properties."
 
 ;;; Kludges for Emacs Bugs
 
+(defvar-local magit--which-function-tick nil)
+
 (defun magit-which-function ()
-  "Return current function name based on point, without caching.
+  "Return current function name based on point, without stale caching.
 
 This is a simple wrapper around `which-function', that resets
 Imenu's potentially outdated and therefore unreliable cache by
-setting `imenu--index-alist' to nil before calling that function."
-  (setq imenu--index-alist nil)
+setting `imenu--index-alist' to nil whenever the buffer has
+changed since the last call."
+  (let ((tick (buffer-chars-modified-tick)))
+    (unless (eql tick magit--which-function-tick)
+      (setq imenu--index-alist nil
+            magit--which-function-tick tick)))
   (which-function))
 
 (static-when (version< emacs-version "31.1")

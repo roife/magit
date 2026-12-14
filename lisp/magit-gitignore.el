@@ -107,7 +107,7 @@ Rules that are defined in that file affect all local repositories."
     (goto-char (point-max))
     (unless (bolp)
       (insert "\n"))
-    (insert (replace-regexp-in-string "\\(\\\\*\\)" "\\1\\1" rule))
+    (insert (string-replace "\\" "\\\\" rule))
     (insert "\n")
     (write-region nil nil file))
   (if stage

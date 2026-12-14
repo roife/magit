@@ -380,17 +380,20 @@ Non-interactively another repository can be specified using the
 optional DIRECTORY argument, which must then name the top-level
 directory of an existing repository."
   (interactive)
-  (let ((default-directory default-directory))
-    (when-let*
-        ((_ directory)
-         (toplevel (magit-toplevel directory))
-         (directory (file-name-as-directory (expand-file-name directory)))
-         (_(file-equal-p directory toplevel)))
-      (setq default-directory directory))
-    (if-let ((buffer
-              (and (not current-prefix-arg)
-                   (not (magit-get-mode-buffer 'magit-status-mode nil 'selected))
-                   (magit-get-mode-buffer 'magit-status-mode))))
+  (let ((default-directory default-directory)
+        (buffer nil))
+    (let ((magit--refresh-cache (or magit--refresh-cache (list (cons 0 0)))))
+      (when-let*
+          ((_ directory)
+           (toplevel (magit-toplevel directory))
+           (directory (file-name-as-directory (expand-file-name directory)))
+           (_(file-equal-p directory toplevel)))
+        (setq default-directory directory))
+      (unless current-prefix-arg
+        (when-let ((buf (magit-get-mode-buffer 'magit-status-mode)))
+          (unless (get-buffer-window buf)
+            (setq buffer buf)))))
+    (if buffer
         (magit-display-buffer buffer)
       (call-interactively #'magit-status))))
 
