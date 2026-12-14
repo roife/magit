@@ -699,6 +699,84 @@ Type \\[magit-commit] to create a commit.
               ign-sub)))
 
 (defvar-local magit--status-last-untracked-mode nil)
+(defvar-local magit--status-last-log-hint nil)
+
+(defun magit-status--prefetch-log-specs (has-oid upstream ahead-state behind-pos)
+  "Build parallel prefetch specs for status header and log sections.
+AHEAD-STATE is `pos' when ahead > 0, `zero' when ahead = 0, or nil."
+  (when has-oid
+    (let ((no-lit (remove "--literal-pathspecs" magit-git-global-arguments))
+          (specs nil))
+      ;; Combined header commit subjects (HEAD + upstream in 1 call)
+      (when (memq 'magit-insert-head-branch-header magit-status-headers-hook)
+        (let ((revs (if (and upstream
+                             (memq 'magit-insert-upstream-branch-header
+                                   magit-status-headers-hook))
+                        (list "HEAD^{commit}" (concat upstream "^{commit}"))
+                      (list "HEAD^{commit}"))))
+          (push (list (cons 'hdr-log revs)
+                      `("log" "--no-walk=unsorted" "--format=%H%x00%h%x00%s"
+                        ,@revs "--"))
+                specs)))
+      ;; Unpushed / Recent log
+      (when (or (memq 'magit-insert-unpushed-to-upstream-or-recent
+                      magit-status-sections-hook)
+                (memq 'magit-insert-unpushed-to-upstream
+                      magit-status-sections-hook))
+        (cond
+          ((and upstream (eq ahead-state 'pos))
+           (let ((largs (magit-log--insert-args "@{upstream}.."
+                                                magit-buffer-log-args)))
+             (push (list (cons 'git-insert largs) largs no-lit) specs)))
+          ((and (memq 'magit-insert-unpushed-to-upstream-or-recent
+                      magit-status-sections-hook)
+                (or (not upstream) (eq ahead-state 'zero))
+                (not (member "--graph" magit-buffer-log-args)))
+           (let ((largs (magit-log--insert-args
+                         nil
+                         (cons (format "-n%d" magit-log-section-commit-count)
+                               (seq-remove (##string-prefix-p "-n" %)
+                                           magit-buffer-log-args)))))
+             (push (list (cons 'git-insert largs) largs no-lit) specs)))))
+      ;; Unpulled log
+      (when (and upstream behind-pos
+                 (memq 'magit-insert-unpulled-from-upstream
+                       magit-status-sections-hook))
+        (let ((largs (magit-log--insert-args "..@{upstream}"
+                                             magit-buffer-log-args)))
+          (push (list (cons 'git-insert largs) largs no-lit) specs)))
+      specs)))
+
+(defun magit-status--seed-hdr-log (out oid upstream want-up)
+  "Validate and seed cached header commit subjects from OUT.
+Return non-nil if OUT matches OID (and UPSTREAM when WANT-UP is non-nil)."
+  (let ((lines (split-string out "\n" t))
+        head-pair up-pair)
+    (dolist (line lines)
+      (pcase (split-string line "\0")
+        (`(,h ,s ,msg)
+         (if (equal h oid)
+             (setq head-pair (cons s msg))
+           (setq up-pair (cons s msg))))))
+    (when (and head-pair (not up-pair) upstream (= (length lines) 1))
+      ;; HEAD and upstream point to the same commit.
+      (setq up-pair head-pair))
+    (when (and head-pair (or (not want-up) up-pair))
+      (magit--refresh-cache-put
+       (list default-directory 'magit-git-string
+             '("log" "--no-walk" "--format=%h %s" "HEAD^{commit}" "--"))
+       (concat (car head-pair) " " (cdr head-pair)))
+      (when up-pair
+        (let ((up-ref (concat upstream "^{commit}")))
+          (magit--refresh-cache-put
+           (list default-directory 'magit-git-string
+                 (list "log" "--no-walk" "--format=%s" up-ref "--"))
+           (cdr up-pair))
+          (magit--refresh-cache-put
+           (list default-directory 'magit-git-string
+                 (list "log" "--no-walk" "--format=%h%x00%s" up-ref "--"))
+           (concat (car up-pair) "\0" (cdr up-pair)))))
+      t)))
 
 (defun magit-status--prefetch-file-diff-specs (v2)
   "Build parallel prefetch specs for visible lazy files or eager diffs."
@@ -752,7 +830,14 @@ Type \\[magit-commit] to create a commit.
     specs))
 
 (defun magit-status--prefetch-all ()
-  "Prefetch independent read-only Git queries in two parallel waves."
+  "Prefetch independent read-only Git queries in parallel waves.
+In lazy-diff mode, when a prior refresh hint is available,
+speculatively include read-only `git log' queries in Wave 1 and
+validate them against the fresh porcelain-v2 snapshot before
+caching, eliminating Wave 2 altogether when no files are
+expanded.  File diffs always stay in Wave 2 after `git status'
+finishes refreshing the index (in eager mode, `git log' runs in
+Wave 2 alongside diffs with zero added Wave 1 contention)."
   (let* ((info magit--status-repo-info)
          (gdir (nth 2 info))
          (bare (nth 3 info))
@@ -781,18 +866,26 @@ Type \\[magit-commit] to create a commit.
                               (file-exists-p (expand-file-name "packed-refs" gdir)))))
          (stash-args '("reflog" "--format=%gd%x00%aN%x00%at%x00%gs" "refs/stash"))
          (tags-args '("for-each-ref" "--format=%(refname:short)" "refs/tags"))
+         (last-hint magit--status-last-log-hint)
+         (spec-log-specs
+          (and last-hint
+               (magit-diff--use-lazy-file-diffs-p)
+               (apply #'magit-status--prefetch-log-specs last-hint)))
          (wave1-specs
-          (delq nil
-                (list (list 'config cfg-args)
-                      (list 'status status-args)
-                      (and want-tags-hdr
-                           (list 'desc-cur '("describe" "--long" "--tags")))
-                      (and want-tags-hdr
-                           (list 'desc-next '("describe" "--contains" "HEAD")))
-                      (and want-stash
-                           (list 'stash stash-args))
-                      (list 'tags tags-args))))
+          (nconc
+           (delq nil
+                 (list (list 'config cfg-args)
+                       (list 'status status-args)
+                       (and want-tags-hdr
+                            (list 'desc-cur '("describe" "--long" "--tags")))
+                       (and want-tags-hdr
+                            (list 'desc-next '("describe" "--contains" "HEAD")))
+                       (and want-stash
+                            (list 'stash stash-args))
+                       (list 'tags tags-args)))
+           spec-log-specs))
          (wave1 (and (not bare) (magit--run-git-parallel wave1-specs)))
+         (spec-results nil)
          (v2 nil))
     ;; Process Wave 1 results
     (pcase-dolist (`(,key ,exit . ,out) wave1)
@@ -825,90 +918,63 @@ Type \\[magit-commit] to create a commit.
          (when (zerop exit)
            (magit--refresh-cache-put
             (list default-directory 'magit-git-insert tags-args)
-            (cons exit out))))))
+            (cons exit out))))
+        ((pred consp)
+         (push (cons key (cons exit out)) spec-results))))
     ;; Remember actual untracked mode from config for future refreshes
     (setq magit--status-last-untracked-mode (magit-status--untracked-mode))
-    ;; Build Wave 2: header log + unpushed/unpulled/recent logs + diffs in parallel
-    (when v2
+    ;; Validate speculative log results and build Wave 2 (missing logs + diffs)
+    (if (not v2)
+        (setq magit--status-last-log-hint nil)
       (let* ((oid (plist-get v2 :oid))
              (upstream (plist-get v2 :upstream))
              (ahead (plist-get v2 :ahead))
              (behind (plist-get v2 :behind))
-             (no-lit (remove "--literal-pathspecs" magit-git-global-arguments))
-             (wave2-specs (magit-status--prefetch-file-diff-specs v2)))
-        ;; Combined header commit subjects (HEAD + upstream in 1 call)
-        (when (and oid (memq 'magit-insert-head-branch-header
-                             magit-status-headers-hook))
-          (let ((revs (if (and upstream
-                               (memq 'magit-insert-upstream-branch-header
-                                     magit-status-headers-hook))
-                          (list "HEAD^{commit}" (concat upstream "^{commit}"))
-                        (list "HEAD^{commit}"))))
-            (push (list 'hdr-log
-                        `("log" "--no-walk=unsorted" "--format=%H%x00%h%x00%s"
-                          ,@revs "--"))
-                  wave2-specs)))
-        ;; Unpushed / Recent log
-        (when (and oid
-                   (or (memq 'magit-insert-unpushed-to-upstream-or-recent
-                             magit-status-sections-hook)
-                       (memq 'magit-insert-unpushed-to-upstream
-                             magit-status-sections-hook)))
-          (cond
-            ((and upstream (integerp ahead) (> ahead 0))
-             (let ((largs (magit-log--insert-args "@{upstream}.."
-                                                  magit-buffer-log-args)))
-               (push (list (cons 'git-insert largs) largs no-lit) wave2-specs)))
-            ((and (memq 'magit-insert-unpushed-to-upstream-or-recent
-                        magit-status-sections-hook)
-                  (or (not upstream) (eql ahead 0))
-                  (not (member "--graph" magit-buffer-log-args)))
-             (let ((largs (magit-log--insert-args
-                           nil
-                           (cons (format "-n%d" magit-log-section-commit-count)
-                                 (seq-remove (##string-prefix-p "-n" %)
-                                             magit-buffer-log-args)))))
-               (push (list (cons 'git-insert largs) largs no-lit) wave2-specs)))))
-        ;; Unpulled log
-        (when (and oid upstream (integerp behind) (> behind 0)
-                   (memq 'magit-insert-unpulled-from-upstream
-                         magit-status-sections-hook))
-          (let ((largs (magit-log--insert-args "..@{upstream}"
-                                               magit-buffer-log-args)))
-            (push (list (cons 'git-insert largs) largs no-lit) wave2-specs)))
-        ;; Execute Wave 2 in parallel
+             (ahead-state (cond ((and (integerp ahead) (> ahead 0)) 'pos)
+                                ((eql ahead 0) 'zero)))
+             (behind-pos (and (integerp behind) (> behind 0)))
+             (want-up (and upstream
+                           (memq 'magit-insert-upstream-branch-header
+                                 magit-status-headers-hook)))
+             (actual-log-specs
+              (magit-status--prefetch-log-specs
+               (and oid t) upstream ahead-state behind-pos))
+             (wave2-specs (magit-status--prefetch-file-diff-specs v2))
+             (spec-stale (not (and last-hint
+                                   (equal upstream (nth 1 last-hint))))))
+        ;; Update hint for the next refresh
+        (setq magit--status-last-log-hint
+              (list (and oid t) upstream ahead-state behind-pos))
+        ;; Validate speculative hdr-log first (also detects mid-flight HEAD races)
+        (let ((hdr-spec (seq-find (##eq (caar %) 'hdr-log) actual-log-specs)))
+          (when hdr-spec
+            (let ((res (and (not spec-stale)
+                            (cdr (assoc (car hdr-spec) spec-results)))))
+              (if (and res (zerop (car res)))
+                  (unless (magit-status--seed-hdr-log
+                           (cdr res) oid upstream want-up)
+                    ;; HEAD or upstream moved mid-flight; reject all speculative logs
+                    (setq spec-stale t)
+                    (push hdr-spec wave2-specs))
+                (push hdr-spec wave2-specs)))))
+        ;; Validate speculative git-insert log specs
+        (dolist (spec actual-log-specs)
+          (unless (eq (caar spec) 'hdr-log)
+            (let ((res (and (not spec-stale)
+                            (cdr (assoc (car spec) spec-results)))))
+              (if (and res (zerop (car res)))
+                  (magit--refresh-cache-put
+                   (list default-directory 'magit-git-insert (cdar spec))
+                   res)
+                (push spec wave2-specs)))))
+        ;; Execute Wave 2 in parallel (only when diffs or missed logs remain)
         (when wave2-specs
           (pcase-dolist (`(,key ,exit . ,out)
                          (magit--run-git-parallel wave2-specs))
             (cond
-              ((eq key 'hdr-log)
+              ((and (consp key) (eq (car key) 'hdr-log))
                (when (zerop exit)
-                 (let ((lines (split-string out "\n" t))
-                       head-pair up-pair)
-                   (dolist (line lines)
-                     (pcase (split-string line "\0")
-                       (`(,h ,s ,msg)
-                        (if (equal h oid)
-                            (setq head-pair (cons s msg))
-                          (setq up-pair (cons s msg))))))
-                   (when (and head-pair (not up-pair) upstream (= (length lines) 1))
-                     ;; HEAD and upstream point to the same commit.
-                     (setq up-pair head-pair))
-                   (when head-pair
-                     (magit--refresh-cache-put
-                      (list default-directory 'magit-git-string
-                            '("log" "--no-walk" "--format=%h %s" "HEAD^{commit}" "--"))
-                      (concat (car head-pair) " " (cdr head-pair))))
-                   (when up-pair
-                     (let ((up-ref (concat upstream "^{commit}")))
-                       (magit--refresh-cache-put
-                        (list default-directory 'magit-git-string
-                              (list "log" "--no-walk" "--format=%s" up-ref "--"))
-                        (cdr up-pair))
-                       (magit--refresh-cache-put
-                        (list default-directory 'magit-git-string
-                              (list "log" "--no-walk" "--format=%h%x00%s" up-ref "--"))
-                        (concat (car up-pair) "\0" (cdr up-pair))))))))
+                 (magit-status--seed-hdr-log out oid upstream want-up)))
               ((and (consp key) (eq (car key) 'git-insert) (zerop exit))
                (magit--refresh-cache-put
                 (list default-directory 'magit-git-insert (cdr key))
