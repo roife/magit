@@ -2237,8 +2237,12 @@ commit or stash at point, then prompt for a commit."
       ([_ buf]
        [win (get-buffer-window buf)]
        [_ (equal (buffer-local-value 'magit-buffer-revision buf) rev)]
-       [_ (equal (buffer-local-value 'magit-buffer-revision-oid buf)
-                 (magit-rev-parse rev))]
+       [_ (let ((oid (buffer-local-value 'magit-buffer-revision-oid buf)))
+            (or (and oid
+                     (string-match-p
+                      "\\`[0-9a-f]\\{40\\}\\(?:[0-9a-f]\\{24\\}\\)?\\'" rev)
+                     (equal oid rev))
+                (equal oid (magit-rev-parse rev))))]
        (with-selected-window win
          (condition-case nil
              (funcall fn)
@@ -3229,38 +3233,81 @@ or a ref which is not a branch, then it inserts nothing."
                        (match-end 0)
                        'font-lock-face 'magit-keyword)))
 
+(defun magit-revision--batch-commit-p (candidates)
+  "Return a hash table of strings in CANDIDATES that resolve to commits."
+  (let ((valid (make-hash-table :test #'equal)))
+    (when candidates
+      (let* ((uniq (let ((seen (make-hash-table :test #'equal))
+                         res)
+                     (dolist (c candidates)
+                       (unless (or (gethash c seen)
+                                   (string-match-p "[\n\r\0]" c))
+                         (puthash c t seen)
+                         (push c res)))
+                     (nreverse res)))
+             (input (mapconcat (##concat % "^{commit}\n") uniq ""))
+             (args (magit-process-git-arguments
+                    (list "cat-file" "--batch-check=%(objecttype)")))
+             (lines
+              (when uniq
+                (magit--with-temp-process-buffer
+                  (if (file-remote-p default-directory)
+                      (let ((infile (make-nearby-temp-file "magit-cat-file")))
+                        (unwind-protect
+                            (progn
+                              (with-temp-file infile (insert input))
+                              (apply #'process-file (magit-git-executable)
+                                     infile (list t nil) nil args))
+                          (ignore-errors (delete-file infile))))
+                    (insert input)
+                    (apply #'call-process-region (point-min) (point-max)
+                           (magit-git-executable) t (list t nil) nil args))
+                  (split-string (buffer-string) "\n" t)))))
+        (cl-mapc (lambda (cand line)
+                   (when (equal line "commit")
+                     (puthash cand t valid)))
+                 uniq lines)))
+    valid))
+
 (defun magit-revision--wash-message-hashes ()
   (when magit-revision-use-hash-sections
     (save-excursion
       ;; Start after beg to prevent a (commit text) section from
       ;; starting at the same point as the (commit-message)
       ;; section.
-      (while (not (eobp))
-        (re-search-forward "\\_<" nil 'move)
-        (let ((beg (point)))
-          (re-search-forward "\\_>" nil t)
-          (when (> (point) beg)
-            (let ((text (buffer-substring-no-properties beg (point))))
-              (when (pcase magit-revision-use-hash-sections
-                      ('quickest ; false negatives and positives
-                       (and (>= (length text) 7)
-                            (string-match-p "[0-9]" text)
-                            (string-match-p "[a-z]" text)))
-                      ('quicker  ; false negatives (number-less hashes)
-                       (and (>= (length text) 7)
-                            (string-match-p "[0-9]" text)
-                            (magit-commit-p text)))
-                      ('quick    ; false negatives (short hashes)
-                       (and (>= (length text) 7)
-                            (magit-commit-p text)))
-                      ('slow
-                       (magit-commit-p text)))
-                (put-text-property beg (point)
-                                   'font-lock-face 'magit-hash)
-                (let ((end (point)))
-                  (goto-char beg)
-                  (magit-insert-section (commit text)
-                    (goto-char end)))))))))))
+      (let (candidates)
+        (while (not (eobp))
+          (re-search-forward "\\_<" nil 'move)
+          (let ((beg (point)))
+            (re-search-forward "\\_>" nil t)
+            (when (> (point) beg)
+              (let ((text (buffer-substring-no-properties beg (point))))
+                (when (pcase magit-revision-use-hash-sections
+                        ('quickest ; false negatives and positives
+                         (and (>= (length text) 7)
+                              (string-match-p "[0-9]" text)
+                              (string-match-p "[a-z]" text)))
+                        ('quicker  ; false negatives (number-less hashes)
+                         (and (>= (length text) 7)
+                              (<= (length text) 64)
+                              (string-match-p "\\`[0-9a-fA-F]+\\'" text)
+                              (string-match-p "[0-9]" text)))
+                        ('quick    ; false negatives (short hashes)
+                         (and (>= (length text) 7)
+                              (<= (length text) 64)
+                              (string-match-p "\\`[0-9a-fA-F]+\\'" text)))
+                        ('slow t))
+                  (push (list beg (point) text) candidates))))))
+        (when candidates
+          (let ((valid (unless (eq magit-revision-use-hash-sections 'quickest)
+                         (magit-revision--batch-commit-p
+                          (mapcar #'caddr candidates)))))
+            (pcase-dolist (`(,beg ,end ,text) (nreverse candidates))
+              (when (or (not valid) (gethash text valid))
+                (put-text-property beg end 'font-lock-face 'magit-hash)
+                (goto-char beg)
+                (magit-insert-section (commit text)
+                  (goto-char end))))))))))
 
 (defun magit-insert-revision-headers ()
   "Insert headers about the commit into a revision buffer."
@@ -3269,7 +3316,8 @@ or a ref which is not a branch, then it inserts nothing."
       (and$ (magit-rev-format "%D" magit-buffer-revision "--decorate=full")
             (concat (magit-format-ref-labels $) " "))
       (propertize
-       (magit-rev-parse (magit--rev-dereference magit-buffer-revision))
+       (or magit-buffer-revision-oid
+           (magit-rev-parse (magit--rev-dereference magit-buffer-revision)))
        'font-lock-face 'magit-hash))
     (let ((beg (point)))
       (magit-rev-insert-format magit-revision-headers-format
@@ -3277,14 +3325,22 @@ or a ref which is not a branch, then it inserts nothing."
       (magit-insert-revision-gravatars magit-buffer-revision beg))
     (when magit-revision-insert-related-refs
       (when (magit-revision-insert-related-refs-display-p 'parents)
-        (dolist (parent (magit-commit-parents magit-buffer-revision))
-          (magit-insert-section (commit parent)
-            (let ((line (magit-rev-format "%h %s" parent)))
-              (string-match "^\\([^ ]+\\) \\(.*\\)" line)
-              (magit-bind-match-strings (hash msg) line
-                (insert "Parent:     ")
-                (insert (propertize hash 'font-lock-face 'magit-hash))
-                (insert " " msg "\n"))))))
+        (let* ((parents (magit-commit-parents magit-buffer-revision))
+               (lines (cond
+                        ((cdr parents)
+                         (magit-git-lines "log" "--no-walk=unsorted"
+                                          "--format=%h %s" parents "--"))
+                        (parents
+                         (list (magit-rev-format "%h %s" (car parents)))))))
+          (cl-mapc
+           (lambda (parent line)
+             (magit-insert-section (commit parent)
+               (string-match "^\\([^ ]+\\) \\(.*\\)" line)
+               (magit-bind-match-strings (hash msg) line
+                 (insert "Parent:     ")
+                 (insert (propertize hash 'font-lock-face 'magit-hash))
+                 (insert " " msg "\n"))))
+           parents lines)))
       (when (magit-revision-insert-related-refs-display-p 'merged)
         (magit--insert-related-refs
          magit-buffer-revision "--merged" "Merged"
