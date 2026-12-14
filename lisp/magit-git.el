@@ -364,20 +364,39 @@ is the cached value.")
 (defmacro magit--with-refresh-cache (key &rest body)
   (declare (indent 1) (debug (form body)))
   (let ((k (gensym))
-        (hit (gensym)))
+        (table (gensym))
+        (depth (gensym))
+        (val (gensym)))
     `(if magit--refresh-cache
-         (let ((,k ,key))
-           (unless (zerop (recursion-depth))
-             (setq magit--refresh-cache nil))
-           (if-let ((,hit (assoc ,k (cdr magit--refresh-cache))))
-               (progn (incf (caar magit--refresh-cache))
-                      (cdr ,hit))
-             (let ((value ,(macroexp-progn body)))
-               (when (zerop (recursion-depth))
-                 (incf (cdar magit--refresh-cache))
-                 (push (cons ,k value)
-                       (cdr magit--refresh-cache)))
-               value)))
+         (let* ((,table (or (cdr magit--refresh-cache)
+                            (let ((ht (make-hash-table :test #'equal)))
+                              (puthash 'magit--recursion-depth
+                                       (recursion-depth) ht)
+                              (setcdr magit--refresh-cache ht))))
+                (,depth (if (hash-table-p ,table)
+                            (or (gethash 'magit--recursion-depth ,table) 0)
+                          0)))
+           (if (> (recursion-depth) ,depth)
+               (progn ,@body)
+             (let ((,k ,key))
+               (if (hash-table-p ,table)
+                   (let ((,val (gethash ,k ,table 'magit--refresh-cache-miss)))
+                     (if (not (eq ,val 'magit--refresh-cache-miss))
+                         (progn (incf (caar magit--refresh-cache))
+                                ,val)
+                       (let ((value ,(macroexp-progn body)))
+                         (when (<= (recursion-depth) ,depth)
+                           (incf (cdar magit--refresh-cache))
+                           (puthash ,k value ,table))
+                         value)))
+                 (if-let ((,val (assoc ,k ,table)))
+                     (progn (incf (caar magit--refresh-cache))
+                            (cdr ,val))
+                   (let ((value ,(macroexp-progn body)))
+                     (when (<= (recursion-depth) ,depth)
+                       (incf (cdar magit--refresh-cache))
+                       (push (cons ,k value) (cdr magit--refresh-cache)))
+                     value))))))
        ,@body)))
 
 (defvar magit-with-editor-envvar "GIT_EDITOR"
@@ -530,17 +549,17 @@ still subject to major changes."
   (magit--with-refresh-cache
       (list default-directory 'magit-git-string-ng args)
     (magit--with-temp-process-buffer
-      (let* ((args (magit-process-git-arguments args))
-             (status (magit-process-git t args)))
+      (let* ((status (magit-process-git t args)))
         (if (zerop status)
             (and (not (bobp))
                  (progn
                    (goto-char (point-min))
                    (magit--eol-substring)))
-          (let ((buf (current-buffer)))
+          (let ((buf (current-buffer))
+                (full-args (magit-process-git-arguments args)))
             (with-current-buffer (magit-process-buffer t)
               (magit-process-insert-section default-directory
-                                            magit-git-executable args
+                                            magit-git-executable full-args
                                             status buf
                                             'magit-section-secondary-heading)))
           (when-let ((status-buf (magit-get-mode-buffer 'magit-status-mode)))
@@ -555,7 +574,7 @@ If there is no output, return nil.  If the output begins with a
 newline, return an empty string.  Like `magit-git-string' but
 ignore `magit-git-debug'."
   (setq args (flatten-tree args))
-  (magit--with-refresh-cache (cons default-directory args)
+  (magit--with-refresh-cache (list default-directory 'magit-git-str args)
     (magit--with-temp-process-buffer
       (magit-process-git (list t nil) args)
       (unless (bobp)
@@ -565,7 +584,7 @@ ignore `magit-git-debug'."
 (defun magit-git-output (&rest args)
   "Execute Git with ARGS, returning its output."
   (setq args (flatten-tree args))
-  (magit--with-refresh-cache (cons default-directory args)
+  (magit--with-refresh-cache (list default-directory 'magit-git-output args)
     (magit--with-temp-process-buffer
       (magit-process-git (list t nil) args)
       (buffer-substring-no-properties (point-min) (point-max)))))
@@ -597,7 +616,7 @@ return nil by default, unless DEFAULT is non-nil, in which case
 return t.  Signal an error if VARIABLE is set but not a boolean."
   (let ((args (list "config" "--bool" "--default" (if default "true" "false")
                     variable)))
-    (magit--with-refresh-cache (cons default-directory args)
+    (magit--with-refresh-cache (list default-directory 'magit-git-config-p args)
       (magit--with-temp-process-buffer
         (let ((status (magit-process-git t args))
               (output (buffer-substring (point-min) (1- (point-max)))))
@@ -673,7 +692,7 @@ If the exit code isn't zero or if there is no output, then return nil.
 Neither of these results is considered an error; if that is what you
 want, then use `magit-git-string-ng' instead."
   (setq args (flatten-tree args))
-  (magit--with-refresh-cache (cons default-directory args)
+  (magit--with-refresh-cache (list default-directory 'magit-git-string args)
     (magit--with-temp-process-buffer
       (and (zerop (apply #'magit-git-insert args))
            (not (bobp))
@@ -883,24 +902,98 @@ See info node `(magit)Debugging Tools' for more information."
 
 ;;; Variables
 
-(defun magit-config-get-from-cached-list (key)
-  (gethash
-   (thread$ key
-     ;; "git config --list" downcases first and last components.
-     (replace-regexp-in-string "\\`[^.]+" #'downcase $ t t)
-     (replace-regexp-in-string "[^.]+\\'" #'downcase $ t t))
-   (magit--with-refresh-cache (cons (magit-toplevel) 'config)
-     (let ((configs (make-hash-table :test #'equal)))
-       (dolist (conf (magit-git-items "config" "--list" "-z"))
-         (let* ((nl-pos (cl-position ?\n conf))
-                (key (substring conf 0 nl-pos))
-                (val (if nl-pos (substring conf (1+ nl-pos)) "")))
-           (puthash key (nconc (gethash key configs) (list val)) configs)))
-       configs))))
+(defun magit--normalize-config-key (key)
+  ;; "git config --list" downcases first and last components.
+  (let* ((first-dot (string-search "." key))
+         (last-dot (and first-dot (cl-position ?. key :from-end t))))
+    (cond ((not first-dot)
+           (downcase key))
+          ((= first-dot last-dot)
+           (downcase key))
+          (t
+           (concat (downcase (substring key 0 first-dot))
+                   (substring key first-dot (1+ last-dot))
+                   (downcase (substring key (1+ last-dot))))))))
+
+(defun magit--config-cached-table ()
+  (magit--with-refresh-cache (cons (magit-toplevel) 'config)
+    (let ((all (make-hash-table :test #'equal))
+          (scoped (and (magit-git-version>= "2.26")
+                       (make-hash-table :test #'equal))))
+      (magit--with-temp-process-buffer
+        (if scoped
+            (progn
+              (magit-git-insert "config" "--list" "--show-scope" "-z")
+              (goto-char (point-min))
+              (while (not (eobp))
+                (let ((sbeg (point)))
+                  (when (search-forward "\0" nil t)
+                    (let ((scope (buffer-substring-no-properties sbeg (1- (point))))
+                          (ebeg (point)))
+                      (when (search-forward "\0" nil t)
+                        (let* ((eend (1- (point)))
+                               (nl (save-excursion
+                                     (goto-char ebeg)
+                                     (search-forward "\n" eend t)))
+                               (k (buffer-substring-no-properties
+                                   ebeg (if nl (1- nl) eend)))
+                               (v (if nl
+                                      (buffer-substring-no-properties nl eend)
+                                    'magit--config-valueless))
+                               (skey (cons scope k)))
+                          (push v (gethash k all))
+                          (push v (gethash skey scoped)))))))))
+          (magit-git-insert "config" "--list" "-z")
+          (goto-char (point-min))
+          (while (not (eobp))
+            (let ((ebeg (point)))
+              (when (search-forward "\0" nil t)
+                (let* ((eend (1- (point)))
+                       (nl (save-excursion
+                             (goto-char ebeg)
+                             (search-forward "\n" eend t)))
+                       (k (buffer-substring-no-properties
+                           ebeg (if nl (1- nl) eend)))
+                       (v (if nl
+                              (buffer-substring-no-properties nl eend)
+                            'magit--config-valueless)))
+                  (push v (gethash k all))))))))
+      (cons all scoped))))
+
+(defun magit--config-scope-name (arg)
+  (pcase arg
+    ("--local"    "local")
+    ("--global"   "global")
+    ("--worktree" "worktree")
+    ("--system"   "system")))
+
+(defun magit--config-get-cached-raw (key &optional arg)
+  (let* ((tables (magit--config-cached-table))
+         (nkey (magit--normalize-config-key key)))
+    (if (not arg)
+        (gethash nkey (car tables))
+      (when-let ((scope (and (cdr tables) (magit--config-scope-name arg))))
+        (gethash (cons scope nkey) (cdr tables))))))
+
+(defun magit-config-get-from-cached-list (key &optional arg)
+  (nreverse
+   (mapcar (##if (eq % 'magit--config-valueless) "" %)
+           (magit--config-get-cached-raw key arg))))
 
 (defun magit-get (&rest keys)
   "Return the value of the Git variable specified by KEYS."
-  (car (last (apply #'magit-get-all keys))))
+  (let ((magit-git-debug nil)
+        (arg (and (or (null (car keys))
+                      (string-prefix-p "--" (car keys)))
+                  (pop keys)))
+        (key (string-join keys ".")))
+    (if (and magit--refresh-cache
+             (or (not arg)
+                 (and (magit--config-scope-name arg)
+                      (cdr (magit--config-cached-table)))))
+        (let ((val (car (magit--config-get-cached-raw key arg))))
+          (if (eq val 'magit--config-valueless) "" val))
+      (car (last (magit-git-items "config" arg "-z" "--get-all" "--include" key))))))
 
 (defun magit-get-all (&rest keys)
   "Return all values of the Git variable specified by KEYS."
@@ -909,8 +1002,11 @@ See info node `(magit)Debugging Tools' for more information."
                       (string-prefix-p "--" (car keys)))
                   (pop keys)))
         (key (string-join keys ".")))
-    (if (and magit--refresh-cache (not arg))
-        (magit-config-get-from-cached-list key)
+    (if (and magit--refresh-cache
+             (or (not arg)
+                 (and (magit--config-scope-name arg)
+                      (cdr (magit--config-cached-table)))))
+        (magit-config-get-from-cached-list key arg)
       (magit-git-items "config" arg "-z" "--get-all" "--include" key))))
 
 (defun magit-get-boolean (&rest keys)
@@ -920,10 +1016,17 @@ Also see `magit-git-config-p'."
                       (string-prefix-p "--" (car keys)))
                   (pop keys)))
         (key (string-join keys ".")))
-    (equal (if magit--refresh-cache
-               (car (last (magit-config-get-from-cached-list key)))
-             (magit-git-str "config" arg "--bool" "--include" key))
-           "true")))
+    (if (and magit--refresh-cache
+             (or (not arg)
+                 (and (magit--config-scope-name arg)
+                      (cdr (magit--config-cached-table)))))
+        (let ((val (car (magit--config-get-cached-raw key arg))))
+          (cond ((eq val 'magit--config-valueless) t)
+                ((not (stringp val)) nil)
+                ((member (downcase val) '("true" "yes" "on" "1")) t)
+                (t nil)))
+      (equal (magit-git-str "config" arg "--bool" "--include" key)
+             "true"))))
 
 (defun magit-set (value &rest keys)
   "Set the value of the Git variable specified by KEYS to VALUE."
@@ -991,7 +1094,7 @@ environment variable, if defined.  Otherwise return the common .git
 directory, falling back to the main .git directory when DIRECTORY does
 not belong to a linked worktree."
   (let ((default-directory (or directory default-directory)))
-    (magit--with-refresh-cache (list default-directory 'magit-gitdir)
+    (magit--with-refresh-cache (list default-directory 'magit-gitdir common)
       (magit--with-safe-default-directory nil
         (and-let*
             ((dir (magit-rev-parse-safe (if common "--git-common-dir" "--git-dir")))
@@ -1040,31 +1143,51 @@ tree, then it is not possible to avoid returning the truename."
       (cons (or directory default-directory) 'magit-toplevel)
     (magit--with-safe-default-directory directory
       (cond-let*
-        ([topdir (magit-rev-parse-safe "--show-toplevel")]
-         [topdir (magit-expand-git-file-name topdir)]
+        ([top+cdup
+          (let ((magit-git-debug nil))
+            (magit--with-temp-process-buffer
+              (when (zerop (magit-process-git
+                            (list t nil)
+                            '("rev-parse" "--show-toplevel" "--show-cdup")))
+                (goto-char (point-min))
+                (unless (eobp)
+                  (let ((top (magit--eol-substring)))
+                    (forward-line 1)
+                    (cons top (if (eobp) "" (magit--eol-substring))))))))]
+         [topdir (magit-expand-git-file-name (car top+cdup))]
          (cond-let*
            (;; Always honor these settings.
             [_(not find-file-visit-truename)]
             [_(not (getenv "GIT_WORK_TREE"))]
-            ;; "--show-cdup" is the relative path to the toplevel from
-            ;; (file-truename default-directory).  Here we pretend it is
-            ;; relative to `default-directory', and go to that directory.
-            ;; Then we check whether "--show-toplevel" still returns the
-            ;; same value and whether "--show-cdup" now is the empty
-            ;; string.  If both is the case, then we are at the toplevel
-            ;; of the same working tree, but also avoided needlessly
-            ;; following any symlinks.
-            [updir (file-name-as-directory
-                    (magit-rev-parse-safe "--show-cdup"))]
+            [cdup (cdr top+cdup)]
+            [updir (file-name-as-directory cdup)]
             [updir (if (file-name-absolute-p updir)
                        (concat (file-remote-p default-directory) updir)
                      (expand-file-name updir))]
-            [updir->topdir
-             (let ((default-directory updir))
-               (and (string-equal (magit-rev-parse-safe "--show-cdup") "")
-                    (magit-rev-parse-safe "--show-toplevel")))]
-            [_(string-equal (magit-expand-git-file-name updir->topdir) topdir)]
-            updir)
+            (cond
+              ((or (string-equal cdup "")
+                   (string-equal (directory-file-name updir) topdir))
+               updir)
+              ((and-let*
+                   ((check
+                     (let ((default-directory updir)
+                           (magit-git-debug nil))
+                       (magit--with-temp-process-buffer
+                         (when (zerop (magit-process-git
+                                       (list t nil)
+                                       '("rev-parse" "--show-cdup"
+                                         "--show-toplevel")))
+                           (goto-char (point-min))
+                           (let ((ucdup (magit--eol-substring)))
+                             (forward-line 1)
+                             (and (string-equal ucdup "")
+                                  (not (eobp))
+                                  (magit--eol-substring)))))))
+                    (_(string-equal (magit-expand-git-file-name check)
+                                    topdir)))
+                 updir))
+              ((concat (file-remote-p default-directory)
+                       (file-name-as-directory topdir)))))
            ((concat (file-remote-p default-directory)
                     (file-name-as-directory topdir)))))
         ([gitdir (magit-rev-parse-safe "--git-dir")]
@@ -2181,22 +2304,24 @@ SORTBY is a key or list of keys to pass to the \"--sort\" flag
 of \"git for-each-ref\" to sort the refs within each namespace.
 When nil, use `magit-list-refs-sortby'.  If both are nil, use
 \"version:refname\", but only for \"refs/tags\"."
-  (let ((format (concat "--format=%(symref)" (or format "%(refname)")))
-        (sortby (mapcar (##concat "--sort=" %)
-                        (ensure-list (or sortby magit-list-refs-sortby)))))
-    (seq-keep (lambda (line)
-                (pcase-let* ((`(,symrefp ,value)
-                              (split-string line ""))
-                             (symrefp (not (equal symrefp ""))))
-                  (and (not symrefp) value)))
-              (mapcan (lambda (ns)
-                        (if (and (not sortby)
-                                 (equal ns "refs/tags"))
-                            (magit-git-lines "for-each-ref" format
-                                             "--sort=-version:refname" ns)
-                          (magit-git-lines "for-each-ref" format sortby ns)))
-                      (ensure-list
-                       (or namespaces magit-list-refs-namespaces))))))
+  (let* ((namespaces (ensure-list (or namespaces magit-list-refs-namespaces)))
+         (sortby (mapcar (##concat "--sort=" %)
+                         (ensure-list (or sortby magit-list-refs-sortby))))
+         (format (concat "--format=%(symref)\f" (or format "%(refname)"))))
+    (copy-sequence
+     (magit--with-refresh-cache
+         (list default-directory 'magit-list-refs namespaces format sortby)
+       (seq-keep (lambda (line)
+                   (and (> (length line) 0)
+                        (= (aref line 0) ?\f)
+                        (substring line 1)))
+                 (mapcan (lambda (ns)
+                           (if (and (not sortby)
+                                    (equal ns "refs/tags"))
+                               (magit-git-lines "for-each-ref" format
+                                                "--sort=-version:refname" ns)
+                             (magit-git-lines "for-each-ref" format sortby ns)))
+                         namespaces))))))
 
 (defun magit-list-branches ()
   "Return list of local and remote-tracking branches."
@@ -2295,7 +2420,9 @@ Optional ARGS are additional arguments passed to \"git branch\"."
       lines)))
 
 (defun magit-list-remotes ()
-  (magit-git-lines "remote"))
+  (copy-sequence
+   (magit--with-refresh-cache (list default-directory 'magit-list-remotes)
+     (magit-git-lines "remote"))))
 
 (defun magit-list-tags ()
   (magit-git-lines "tag"))
@@ -2340,12 +2467,29 @@ Optional ARGS are additional arguments passed to \"git branch\"."
 
 (defun magit-list-module-paths ()
   (magit-with-toplevel
-    (seq-keep (##and (string-match "^160000 [0-9a-z]\\{40,\\} 0\t\\(.+\\)$" %)
-                     (match-str 1 %))
-              (magit-git-items "ls-files" "-z" "--stage"))))
+    (copy-sequence
+     (magit--with-refresh-cache (list default-directory 'magit-list-module-paths)
+       (seq-keep (##and (string-match "^160000 [0-9a-z]\\{40,\\} 0\t\\(.+\\)$" %)
+                        (match-str 1 %))
+                 (magit-git-items "ls-files" "-z" "--stage"))))))
 
 (defun magit-list-module-names ()
   (mapcar #'magit-get-submodule-name (magit-list-module-paths)))
+
+(defun magit--submodule-name-table ()
+  (let ((topdir (magit-toplevel)))
+    (magit--with-refresh-cache (list topdir 'magit--submodule-name-table)
+      (let ((ht (make-hash-table :test #'equal))
+            (gitmodules (expand-file-name ".gitmodules" topdir)))
+        (when (file-exists-p gitmodules)
+          (dolist (entry (magit-git-items
+                          "config" "-z" "-f" gitmodules
+                          "--get-regexp" "^submodule\\..*\\.path$"))
+            (when-let ((nl (string-search "\n" entry)))
+              (let ((name (substring entry 10 (- nl 5)))
+                    (path (directory-file-name (substring entry (1+ nl)))))
+                (puthash path name ht)))))
+        ht))))
 
 (defun magit-get-submodule-name (path)
   "Return the name of the submodule at PATH.
@@ -2353,16 +2497,8 @@ PATH has to be relative to the super-repository."
   (if (magit-git-version>= "2.38.0")
       ;; "git submodule--helper name" was removed,
       ;; but might still come back in another form.
-      (substring
-       (car (split-string
-             (car (or (magit-git-items
-                       "config" "-z"
-                       "-f" (expand-file-name ".gitmodules" (magit-toplevel))
-                       "--get-regexp" "^submodule\\..*\\.path$"
-                       (concat "^" (regexp-quote (directory-file-name path)) "$"))
-                      (error "No such submodule `%s'" path)))
-             "\n"))
-       10 -5)
+      (or (gethash (directory-file-name path) (magit--submodule-name-table))
+          (error "No such submodule `%s'" path))
     (magit-git-string "submodule--helper" "name" path)))
 
 (defun magit-list-worktrees ()
@@ -2376,46 +2512,57 @@ See git-worktree(1) manpage for the meaning of the various parts.
 This function corrects a situation where \"git worktree list\"
 would claim a worktree is bare, even though the working tree is
 specified using `core.worktree'."
-  (let ((remote (file-remote-p default-directory))
-        worktrees worktree)
-    (dolist (line (if (magit-git-version>= "2.36")
-                      (magit-git-items "worktree" "list" "--porcelain" "-z")
-                    (magit-git-lines "worktree" "list" "--porcelain")))
-      (cond ((string-prefix-p "worktree" line)
-             (let ((path (substring line 9)))
-               (when remote
-                 (setq path (concat remote path)))
-               ;; If the git directory is separate from the main
-               ;; worktree, then "git worktree" returns the git
-               ;; directory instead of the worktree, which isn't
-               ;; what it is supposed to do and not what we want.
-               ;; However, if the worktree has been removed, then
-               ;; we want to return it anyway; instead of nil.
-               (setq path (or (magit-toplevel path) path))
-               (setq worktree (list path nil nil nil nil nil nil))
-               (push worktree worktrees)))
-            ((string-prefix-p "HEAD" line)
-             (setf (nth 1 worktree) (substring line 5)))
-            ((string-prefix-p "branch" line)
-             (setf (nth 2 worktree) (substring line 18)))
-            ((string-equal line "bare")
-             (let* ((default-directory (car worktree))
-                    (wt (and (not (magit-get-boolean "core.bare"))
-                             (magit-get "core.worktree"))))
-               (cond ((and wt (file-exists-p (expand-file-name wt)))
-                      (setf (nth 0 worktree) (expand-file-name wt))
-                      (setf (nth 2 worktree) (magit-rev-parse "HEAD"))
-                      (setf (nth 3 worktree) (magit-get-current-branch)))
-                     ((setf (nth 3 worktree) t)))))
-            ((string-equal "detached" line)
-             (setf (nth 4 worktree) t))
-            ((string-prefix-p "locked" line)
-             (setf (nth 5 worktree)
-                   (if (> (length line) 6) (substring line 7) t)))
-            ((string-prefix-p "prunable" line)
-             (setf (nth 6 worktree)
-                   (if (> (length line) 8) (substring line 9) t)))))
-    (nreverse worktrees)))
+  (mapcar
+   #'copy-sequence
+   (magit--with-refresh-cache (list default-directory 'magit-list-worktrees)
+     (let ((remote (file-remote-p default-directory))
+           worktrees worktree)
+       (dolist (line (if (magit-git-version>= "2.36")
+                         (magit-git-items "worktree" "list" "--porcelain" "-z")
+                       (magit-git-lines "worktree" "list" "--porcelain")))
+         (cond ((string-prefix-p "worktree" line)
+                (let ((path (substring line 9)))
+                  (when remote
+                    (setq path (concat remote path)))
+                  ;; If the git directory is separate from the main
+                  ;; worktree, then "git worktree" returns the git
+                  ;; directory instead of the worktree, which isn't
+                  ;; what it is supposed to do and not what we want.
+                  ;; However, if the worktree has been removed, then
+                  ;; we want to return it anyway; instead of nil.
+                  (setq path
+                        (if (and (not (eq system-type 'windows-nt))
+                                 (file-exists-p (expand-file-name ".git" path)))
+                            (file-name-as-directory
+                             (if find-file-visit-truename
+                                 (file-truename path)
+                               path))
+                          (or (magit-toplevel (file-name-as-directory path))
+                              path)))
+                  (setq worktree (list path nil nil nil nil nil nil))
+                  (push worktree worktrees)))
+               ((string-prefix-p "HEAD" line)
+                (setf (nth 1 worktree) (substring line 5)))
+               ((string-prefix-p "branch" line)
+                (setf (nth 2 worktree) (substring line 18)))
+               ((string-equal line "bare")
+                (let* ((default-directory (car worktree))
+                       (wt (and (not (magit-get-boolean "core.bare"))
+                                (magit-get "core.worktree"))))
+                  (cond ((and wt (file-exists-p (expand-file-name wt)))
+                         (setf (nth 0 worktree) (expand-file-name wt))
+                         (setf (nth 2 worktree) (magit-rev-parse "HEAD"))
+                         (setf (nth 3 worktree) (magit-get-current-branch)))
+                        ((setf (nth 3 worktree) t)))))
+               ((string-equal "detached" line)
+                (setf (nth 4 worktree) t))
+               ((string-prefix-p "locked" line)
+                (setf (nth 5 worktree)
+                      (if (> (length line) 6) (substring line 7) t)))
+               ((string-prefix-p "prunable" line)
+                (setf (nth 6 worktree)
+                      (if (> (length line) 8) (substring line 9) t)))))
+       (nreverse worktrees)))))
 
 (defun magit-symbolic-ref-p (string)
   "Return t if STRING is a reference, nil otherwise.
