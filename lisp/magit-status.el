@@ -311,6 +311,7 @@ prefix arguments:
   arguments."
   (interactive
     (let ((magit--refresh-cache (list (cons 0 0))))
+      (magit-status--prime-repo-info-for-dir default-directory t)
       (list (and (or current-prefix-arg (not (magit-toplevel)))
                  (progn (magit--assert-usable-git)
                         (magit-read-repository
@@ -501,49 +502,106 @@ Type \\[magit-commit] to create a commit.
 
 (defvar-local magit--status-repo-info nil
   "Cached (DEFAULT-DIRECTORY TOPLEVEL GITDIR BARE-P TRUENAME-P) for this buffer.")
+(put 'magit--status-repo-info 'permanent-local t)
 
-(defun magit-status--prime-repo-info-for-dir (dir)
-  "Resolve toplevel, gitdir, and bare-repo-p for DIR in one git call."
+(defun magit-status--fast-local-repo-info (dir)
+  "Resolve (TOPLEVEL . GITDIR) for standard local non-bare repo DIR without git.
+Return nil if DIR cannot be resolved unambiguously in pure Elisp."
+  (when (and (stringp dir)
+             (not (file-remote-p dir))
+             (not (getenv "GIT_DIR"))
+             (not (getenv "GIT_WORK_TREE"))
+             (not (getenv "GIT_CEILING_DIRECTORIES"))
+             (not (getenv "GIT_COMMON_DIR"))
+             (file-directory-p dir)
+             (not (file-symlink-p (directory-file-name dir)))
+             (not (string-match-p "\\(?:/\\|\\`\\)\\.git\\(?:/\\|\\'\\)" dir)))
+    (let* ((expanded (file-name-as-directory (expand-file-name dir)))
+           (top (locate-dominating-file expanded ".git")))
+      (when top
+        (let* ((top-dir (file-name-as-directory (expand-file-name top)))
+               (dotgit (expand-file-name ".git" top-dir)))
+          (when (and (file-directory-p dotgit)
+                     (not (file-symlink-p dotgit))
+                     (file-regular-p (expand-file-name "HEAD" dotgit))
+                     (file-regular-p (expand-file-name "config" dotgit)))
+            (let* ((real-top (file-name-as-directory (file-truename top-dir)))
+                   (real-exp (file-name-as-directory (file-truename expanded)))
+                   (real-dom (locate-dominating-file real-exp ".git")))
+              (when (and real-dom
+                         (equal (file-name-as-directory (file-truename real-dom))
+                                real-top)
+                         (not (string-match-p
+                               "\\(?:/\\|\\`\\)\\.git\\(?:/\\|\\'\\)"
+                               real-exp))
+                         (ignore-errors
+                           (with-temp-buffer
+                             (insert-file-contents
+                              (expand-file-name "config" dotgit) nil 0 16384)
+                             (let ((case-fold-search t))
+                               (not (re-search-forward
+                                     "^[ \t]*\\(?:bare[ \t]*=[ \t]*true\\|worktree[ \t]*=\\)"
+                                     nil t))))))
+                (let* ((res-top (if find-file-visit-truename real-top top-dir))
+                       (res-gdir (file-name-as-directory
+                                  (expand-file-name ".git" res-top))))
+                  (cons res-top res-gdir))))))))))
+
+(defun magit-status--prime-repo-info-for-dir (dir &optional fast-only)
+  "Resolve toplevel, gitdir, and bare-repo-p for DIR into refresh cache.
+Prefer pure-Elisp local repository resolution; unless FAST-ONLY is
+non-nil, fall back to a single `git rev-parse' invocation."
   (when (and magit--refresh-cache
              (not (getenv "GIT_DIR"))
              (not (getenv "GIT_WORK_TREE")))
-    (let ((default-directory dir)
-          (magit-git-debug nil))
-      (magit--with-temp-process-buffer
-        (when (zerop (magit-process-git
-                      (list t nil)
-                      '("rev-parse" "--show-toplevel" "--show-cdup"
-                        "--git-dir" "--is-bare-repository")))
-          (goto-char (point-min))
-          (let* ((raw-top (magit--eol-substring))
-                 (cdup    (progn (forward-line 1) (magit--eol-substring)))
-                 (raw-gd  (progn (forward-line 1) (magit--eol-substring)))
-                 (bare-s  (progn (forward-line 1) (magit--eol-substring))))
-            (when (and (> (length raw-top) 0)
-                       (> (length raw-gd) 0)
-                       (member bare-s '("true" "false")))
-              (let* ((top-expanded (magit-expand-git-file-name raw-top))
-                     (top (or (and (not find-file-visit-truename)
-                                   (let* ((updir (file-name-as-directory cdup))
-                                          (updir (if (file-name-absolute-p updir)
-                                                     (concat (file-remote-p dir) updir)
-                                                   (expand-file-name updir dir))))
-                                     (and (file-equal-p updir top-expanded)
-                                          updir)))
-                              (file-name-as-directory
-                               (concat (file-remote-p dir) top-expanded))))
-                     (gdir (file-name-as-directory
-                            (let ((gd (magit-expand-git-file-name raw-gd)))
-                              (if (file-remote-p gd)
-                                  gd
-                                (concat (file-remote-p dir) gd)))))
-                     (bare-out (concat bare-s "\n")))
-                (dolist (d (if (equal dir top) (list dir) (list dir top)))
-                  (magit--refresh-cache-put (cons d 'magit-toplevel) top)
-                  (magit--refresh-cache-put (list d 'magit-gitdir nil) gdir)
-                  (magit--refresh-cache-put
-                   (list d 'magit-git-output '("rev-parse" "--is-bare-repository"))
-                   bare-out))))))))))
+    (if-let ((fast (magit-status--fast-local-repo-info dir)))
+        (let ((top (car fast))
+              (gdir (cdr fast)))
+          (dolist (d (if (equal dir top) (list dir) (list dir top)))
+            (magit--refresh-cache-put (cons d 'magit-toplevel) top)
+            (magit--refresh-cache-put (list d 'magit-gitdir nil) gdir)
+            (magit--refresh-cache-put
+             (list d 'magit-git-output '("rev-parse" "--is-bare-repository"))
+             "false\n"))
+          t)
+      (unless fast-only
+        (let ((default-directory dir)
+              (magit-git-debug nil))
+          (magit--with-temp-process-buffer
+            (when (zerop (magit-process-git
+                          (list t nil)
+                          '("rev-parse" "--show-toplevel" "--show-cdup"
+                            "--git-dir" "--is-bare-repository")))
+              (goto-char (point-min))
+              (let* ((raw-top (magit--eol-substring))
+                     (cdup    (progn (forward-line 1) (magit--eol-substring)))
+                     (raw-gd  (progn (forward-line 1) (magit--eol-substring)))
+                     (bare-s  (progn (forward-line 1) (magit--eol-substring))))
+                (when (and (> (length raw-top) 0)
+                           (> (length raw-gd) 0)
+                           (member bare-s '("true" "false")))
+                  (let* ((top-expanded (magit-expand-git-file-name raw-top))
+                         (top (or (and (not find-file-visit-truename)
+                                       (let* ((updir (file-name-as-directory cdup))
+                                              (updir (if (file-name-absolute-p updir)
+                                                         (concat (file-remote-p dir) updir)
+                                                       (expand-file-name updir dir))))
+                                         (and (file-equal-p updir top-expanded)
+                                              updir)))
+                                  (file-name-as-directory
+                                   (concat (file-remote-p dir) top-expanded))))
+                         (gdir (file-name-as-directory
+                                (let ((gd (magit-expand-git-file-name raw-gd)))
+                                  (if (file-remote-p gd)
+                                      gd
+                                    (concat (file-remote-p dir) gd)))))
+                         (bare-out (concat bare-s "\n")))
+                    (dolist (d (if (equal dir top) (list dir) (list dir top)))
+                      (magit--refresh-cache-put (cons d 'magit-toplevel) top)
+                      (magit--refresh-cache-put (list d 'magit-gitdir nil) gdir)
+                      (magit--refresh-cache-put
+                       (list d 'magit-git-output '("rev-parse" "--is-bare-repository"))
+                       bare-out))))))))))))
 
 (defun magit-status--seed-repo-info ()
   "Populate refresh cache with verified repository metadata."
@@ -699,7 +757,9 @@ Type \\[magit-commit] to create a commit.
               ign-sub)))
 
 (defvar-local magit--status-last-untracked-mode nil)
+(put 'magit--status-last-untracked-mode 'permanent-local t)
 (defvar-local magit--status-last-log-hint nil)
+(put 'magit--status-last-log-hint 'permanent-local t)
 
 (defun magit-status--prefetch-log-specs (has-oid upstream ahead-state behind-pos)
   "Build parallel prefetch specs for status header and log sections.
