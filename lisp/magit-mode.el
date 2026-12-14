@@ -1087,10 +1087,18 @@ repository.
 
 Run hooks `magit-pre-refresh-hook' and `magit-post-refresh-hook'."
   (interactive)
-  (magit-run-hook-with-benchmark 'magit-pre-refresh-hook)
-  (dolist (buffer (magit-mode-get-buffers))
-    (with-current-buffer buffer (magit-refresh-buffer)))
-  (magit-run-hook-with-benchmark 'magit-post-refresh-hook))
+  (let ((magit--refresh-cache (or magit--refresh-cache (list (cons 0 0))))
+        (magit--refresh-stderr-file (or magit--refresh-stderr-file (list nil)))
+        (own-stderr (not magit--refresh-stderr-file)))
+    (unwind-protect
+        (progn
+          (magit-run-hook-with-benchmark 'magit-pre-refresh-hook)
+          (dolist (buffer (magit-mode-get-buffers))
+            (with-current-buffer buffer (magit-refresh-buffer)))
+          (magit-run-hook-with-benchmark 'magit-post-refresh-hook))
+      (when (and own-stderr (car magit--refresh-stderr-file))
+        (ignore-errors (delete-file (car magit--refresh-stderr-file))))
+      (run-hooks 'magit-unwind-refresh-hook))))
 
 (defvar-local magit--refresh-start-time nil)
 
