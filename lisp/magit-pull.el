@@ -109,15 +109,15 @@ push-remote."
 (defun magit-pull--pushbranch-description ()
   ;; Also used by `magit-rebase-onto-pushremote'.
   (let* ((branch (magit-get-current-branch))
-         (target (magit-get-push-branch branch t))
-         (remote (magit-get-push-remote branch))
-         (v (magit--push-remote-variable branch t)))
-    (cond (target)
-          ((member remote (magit-list-remotes))
-           (format "%s, replacing non-existent" v))
-          (remote
-           (format "%s, replacing invalid" v))
-          ((format "%s, setting that" v)))))
+         (target (magit-get-push-branch branch t)))
+    (or target
+        (let ((remote (magit-get-push-remote branch))
+              (v (magit--push-remote-variable branch t)))
+          (cond ((and remote (member remote (magit-list-remotes)))
+                 (format "%s, replacing non-existent" v))
+                (remote
+                 (format "%s, replacing invalid" v))
+                ((format "%s, setting that" v)))))))
 
 ;;;###autoload(autoload 'magit-pull-from-upstream "magit-pull" nil t)
 (transient-define-suffix magit-pull-from-upstream (args)

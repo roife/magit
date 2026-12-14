@@ -115,18 +115,18 @@ argument the push-remote can be changed before pushed to it."
 
 (defun magit-push--pushbranch-description ()
   (let* ((branch (magit-get-current-branch))
-         (target (magit-get-push-branch branch t))
-         (remote (magit-get-push-remote branch))
-         (v (magit--push-remote-variable branch t)))
-    (cond
-      (target)
-      ((member remote (magit-list-remotes))
-       (format "%s, creating it"
-               (magit--propertize-face (concat remote "/" branch)
-                                       'magit-branch-remote)))
-      (remote
-       (format "%s, replacing invalid" v))
-      ((format "%s, setting that" v)))))
+         (target (magit-get-push-branch branch t)))
+    (or target
+        (let ((remote (magit-get-push-remote branch))
+              (v (magit--push-remote-variable branch t)))
+          (cond
+            ((and remote (member remote (magit-list-remotes)))
+             (format "%s, creating it"
+                     (magit--propertize-face (concat remote "/" branch)
+                                             'magit-branch-remote)))
+            (remote
+             (format "%s, replacing invalid" v))
+            ((format "%s, setting that" v)))))))
 
 ;;;###autoload(autoload 'magit-push-current-to-upstream "magit-push" nil t)
 (transient-define-suffix magit-push-current-to-upstream (args)

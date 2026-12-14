@@ -80,12 +80,30 @@
   (let ((var (oref obj variable)))
     (cond
       ((cl-typep obj 'magit--git-variable:boolean)
-       (with-temp-buffer
-         (and (zerop (magit-process-git t "config" "--bool" arg var))
-              (buffer-substring (point-min) (1- (point-max))))))
+       (if (and magit--refresh-cache
+                (or (not arg)
+                    (and (magit--config-scope-name arg)
+                         (cdr (magit--config-cached-table)))))
+           (let ((val (car (magit--config-get-cached-raw var arg))))
+             (cond ((eq val 'magit--config-valueless) "true")
+                   ((not (stringp val)) nil)
+                   ((member (downcase val) '("true" "yes" "on" "1")) "true")
+                   ((member (downcase val) '("false" "no" "off" "0" "")) "false")
+                   (t nil)))
+         (with-temp-buffer
+           (and (zerop (magit-process-git t "config" "--bool" arg var))
+                (buffer-substring (point-min) (1- (point-max)))))))
       ((oref obj multi-value)
        (magit-get-all arg var))
       ((magit-get arg var)))))
+
+(defun magit--transient-with-refresh-cache (fn &rest args)
+  (let ((magit--refresh-cache (or magit--refresh-cache (list (cons 0 0)))))
+    (apply fn args)))
+
+(advice-add 'transient-setup :around #'magit--transient-with-refresh-cache)
+(advice-add 'transient--redisplay :around #'magit--transient-with-refresh-cache)
+(advice-add 'transient--refresh-transient :around #'magit--transient-with-refresh-cache)
 
 ;;;; Read
 
