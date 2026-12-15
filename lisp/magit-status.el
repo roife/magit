@@ -261,6 +261,21 @@ the synchronous path."
   :group 'magit-status
   :type 'boolean)
 
+(defcustom magit-status-progressive-refresh nil
+  "Whether async `magit-status' refreshes paint tracked changes before untracked.
+
+Only takes effect when `magit-status-async-refresh' is also
+non-nil and untracked files are enabled.  Phase 1 runs a fast
+lock-free `git status' with `-uno --no-renames' so Head, Staged,
+Unstaged, Stashes, and Logs render quickly without waiting for
+untracked directory traversal or rename detection.  Phase 2 then
+fetches untracked files (and exact rename status when staged
+additions and deletions coexist) in the background, redrawing
+only if the result changed."
+  :package-version '(magit . "4.3.0")
+  :group 'magit-status
+  :type 'boolean)
+
 ;;; Commands
 
 ;;;###autoload
@@ -1081,8 +1096,11 @@ Return non-nil if OUT matches OID (and UPSTREAM when WANT-UP is non-nil)."
              (push (list (cons 'git-insert args) args gargs) specs))))))
     specs))
 
-(defun magit-status--prefetch-plan-wave1 ()
+(defun magit-status--prefetch-plan-wave1 (&optional progressive)
   "Build Wave 1 prefetch plan using stat-validated cross-refresh caches.
+When PROGRESSIVE is non-nil and untracked files are enabled, plan
+a fast Phase 1 status query (`--no-optional-locks -uno --no-renames')
+and defer untracked scanning to a background Phase 2 pass.
 Return nil if parallel prefetch cannot be used for the current buffer."
   (let* ((info magit--status-repo-info)
          (top  (nth 1 info))
@@ -1119,7 +1137,23 @@ Return nil if parallel prefetch cannot be used for the current buffer."
                                  'no)
                                 ((eq magit-status-show-untracked-files 'all) 'all)
                                 (t 'normal))))
-             (status-args (magit-status--porcelain-v2-args u-guess ign-sub t))
+             (prog-active (and progressive
+                               (not (eq u-guess 'no))
+                               (memq 'magit-insert-untracked-files
+                                     magit-status-sections-hook)
+                               (magit-git-version>= "2.15.0")))
+             (prev-untracked
+              (and prog-active
+                   magit--status-last-v2
+                   (eq (plist-get magit--status-last-v2 :untracked-mode) u-guess)
+                   (plist-get magit--status-last-v2 :untracked)))
+             (status-spec
+              (if prog-active
+                  (list 'status
+                        (magit-status--porcelain-v2-args 'no ign-sub t t)
+                        (cons "--no-optional-locks" magit-git-global-arguments))
+                (list 'status
+                      (magit-status--porcelain-v2-args u-guess ign-sub t))))
              (want-tags-hdr (memq 'magit-insert-tags-header magit-status-headers-hook))
              (want-stash (and (memq 'magit-insert-stashes magit-status-sections-hook)
                               (or (file-exists-p (expand-file-name "refs/stash" gdir))
@@ -1185,7 +1219,7 @@ Return nil if parallel prefetch cannot be used for the current buffer."
               (nconc
                (delq nil
                      (list (and (not cfg-hit) (list 'config cfg-args))
-                           (list 'status status-args)
+                           status-spec
                            (and want-tags-hdr (not desc-hit)
                                 (list 'desc-cur '("describe" "--long" "--tags")))
                            (and want-tags-hdr (not desc-hit)
@@ -1198,6 +1232,8 @@ Return nil if parallel prefetch cannot be used for the current buffer."
         (list :gdir gdir
               :ign-sub ign-sub
               :u-guess u-guess
+              :progressive prog-active
+              :prev-untracked prev-untracked
               :cfg-args cfg-args
               :cfg-stamp cfg-stamp
               :cfg-hit cfg-hit
@@ -1223,6 +1259,8 @@ Return (V2 . WAVE2-SPECS) where WAVE2-SPECS are any remaining queries to run."
   (let* ((pcache magit--status-persistent-cache)
          (ign-sub (plist-get plan :ign-sub))
          (u-guess (plist-get plan :u-guess))
+         (progressive (plist-get plan :progressive))
+         (prev-untracked (plist-get plan :prev-untracked))
          (cfg-args (plist-get plan :cfg-args))
          (cfg-stamp (plist-get plan :cfg-stamp))
          (cfg-hit (plist-get plan :cfg-hit))
@@ -1266,7 +1304,12 @@ Return (V2 . WAVE2-SPECS) where WAVE2-SPECS are any remaining queries to run."
                (setq pcache (plist-put pcache :config-unusable t))))))
         ('status
          (when (zerop exit)
-           (setq v2 (magit-status--parse-porcelain-v2 out u-guess ign-sub))
+           (setq v2 (magit-status--parse-porcelain-v2
+                     out u-guess ign-sub progressive))
+           (when progressive
+             (plist-put v2 :untracked prev-untracked)
+             ;; Preserve OID for `magit-unstage-1', but mark incomplete until Phase 2.
+             (setq magit--status-last-v2 (copy-sequence v2)))
            (magit-status--seed-porcelain-v2 v2)))
         ('desc-cur
          (let ((val (and (zerop exit) (> (length out) 0)
@@ -1301,7 +1344,14 @@ Return (V2 . WAVE2-SPECS) where WAVE2-SPECS are any remaining queries to run."
         ((pred consp)
          (push (cons key (cons exit out)) spec-results))))
     ;; Remember actual untracked mode from config for future refreshes
-    (setq magit--status-last-untracked-mode (magit-status--untracked-mode))
+    (let ((actual-u (magit-status--untracked-mode)))
+      (setq magit--status-last-untracked-mode actual-u)
+      ;; In progressive Phase 1, match v2 :untracked-mode to ACTUAL-U so
+      ;; `magit-insert-untracked-files' never triggers a synchronous `ls-files'.
+      (when (and progressive v2)
+        (plist-put v2 :untracked-mode actual-u)
+        (when (eq actual-u 'no)
+          (plist-put v2 :untracked nil))))
     ;; Validate cross-refresh hits & speculative logs against fresh v2
     (let ((wave2-specs nil))
       (if (not v2)
@@ -1509,6 +1559,72 @@ refreshes to a single `git status --porcelain=v2' invocation."
       (setq magit-status--async-cancel nil)
       (funcall fn))))
 
+(defun magit-status--start-progressive-slow-pass (buf gen cache plan v2)
+  "Launch Phase 2 background scan for untracked files (and renames if needed).
+Updates `magit--status-last-v2' to complete and redraws BUF only
+if the final file lists differ from Phase 1."
+  (let* ((actual-u magit--status-last-untracked-mode)
+         (ign-sub (plist-get plan :ign-sub))
+         (staged (plist-get v2 :staged))
+         (has-del (seq-some (##equal (car %) "D") staged))
+         (has-add (seq-some (##equal (car %) "A") staged))
+         (need-full (and has-del has-add))
+         (no-lock-gargs (cons "--no-optional-locks" magit-git-global-arguments)))
+    (if (and (eq actual-u 'no) (not need-full))
+        (progn
+          (plist-put v2 :complete t)
+          (setq magit--status-last-v2 v2))
+      (let ((slow-spec
+             (if need-full
+                 (list 'slow-full
+                       (magit-status--porcelain-v2-args actual-u ign-sub t)
+                       no-lock-gargs)
+               (list 'slow-untracked
+                     (delq nil
+                           (list "ls-files" "--others" "--exclude-standard" "-z"
+                                 (unless (eq actual-u 'all) "--directory")
+                                 (unless (eq actual-u 'all) "--no-empty-directory")))
+                     no-lock-gargs))))
+        (setq magit-status--async-cancel
+              (magit--run-git-parallel-async
+               (list slow-spec)
+               (lambda (res)
+                 (when (and (buffer-live-p buf)
+                            (eql gen (buffer-local-value
+                                      'magit-status--async-gen buf)))
+                   (with-current-buffer buf
+                     (setq magit-status--async-cancel nil)
+                     (pcase-let ((`((,key ,exit . ,out)) res))
+                       (when (zerop exit)
+                         (let ((changed nil)
+                               (final-v2 nil))
+                           (pcase key
+                             ('slow-untracked
+                              (let ((new-u (split-string out "\0" t)))
+                                (setq changed (not (equal new-u (plist-get v2 :untracked))))
+                                (setq final-v2 (copy-sequence v2))
+                                (plist-put final-v2 :untracked new-u)
+                                (plist-put final-v2 :complete t)))
+                             ('slow-full
+                              (setq final-v2
+                                    (magit-status--parse-porcelain-v2
+                                     out actual-u ign-sub))
+                              (setq changed
+                                    (not (and (equal (plist-get final-v2 :untracked)
+                                                     (plist-get v2 :untracked))
+                                              (equal (plist-get final-v2 :staged)
+                                                     (plist-get v2 :staged))
+                                              (equal (plist-get final-v2 :unstaged)
+                                                     (plist-get v2 :unstaged)))))))
+                           (when final-v2
+                             (let ((magit--refresh-cache cache))
+                               (magit-status--seed-porcelain-v2 final-v2))
+                             (when changed
+                               (let ((magit--refresh-cache cache)
+                                     (magit--status-sync-refresh t)
+                                     (magit--status-prefetch-already-done t))
+                                 (magit-refresh-buffer nil))))))))))))))))
+
 (defun magit-status--try-async-refresh (created initial-section select-section)
   "Start a non-blocking async prefetch and redraw for `magit-status-mode'.
 Return non-nil if an async refresh was started, nil to fall back to sync."
@@ -1527,11 +1643,13 @@ Return non-nil if an async refresh was started, nil to fall back to sync."
     (let ((cache (list (cons 0 0))))
       (let ((magit--refresh-cache cache))
         (magit-status--seed-repo-info)
-        (when-let ((plan (magit-status--prefetch-plan-wave1)))
+        (when-let ((plan (magit-status--prefetch-plan-wave1
+                          magit-status-progressive-refresh)))
           (magit-status--cancel-async)
           (let* ((gen magit-status--async-gen)
                  (buf (current-buffer))
                  (w1-specs (plist-get plan :wave1-specs))
+                 (progressive (plist-get plan :progressive))
                  (apply-redraw
                   (lambda (v2)
                     (when (and (buffer-live-p buf)
@@ -1545,7 +1663,11 @@ Return non-nil if an async refresh was started, nil to fall back to sync."
                           (magit-refresh-buffer
                            created
                            :initial-section initial-section
-                           :select-section select-section)))))))
+                           :select-section select-section))
+                        (when (and progressive v2
+                                   (eql gen magit-status--async-gen))
+                          (magit-status--start-progressive-slow-pass
+                           buf gen cache plan v2)))))))
             (when (and created (= (point-min) (point-max)))
               (let ((inhibit-read-only t))
                 (magit-insert-section (status)
