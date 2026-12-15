@@ -3706,6 +3706,51 @@ It the SECTION has a different type, then do nothing."
             (insert (propertize " (binary)"
                                 'font-lock-face 'magit-diff-file-heading))))))))
 
+(defun magit-diff--guard-lazy-washer (section)
+  "Wrap SECTION's lazy washer so errors or `C-g' roll back cleanly.
+Magit clears a section's `washer' slot before invoking it; if
+washing aborts partway through, remove any partial text/children,
+restore ancestor end-marker insertion types, and re-arm the washer
+so pressing TAB remains retryable."
+  (when-let ((wash (oref section washer)))
+    (cl-labels ((guarded ()
+                  (let ((pos (point))
+                        (old-header (oref section header))
+                        (old-binary (oref section binary))
+                        (success nil))
+                    (unwind-protect
+                        (progn
+                          (funcall wash)
+                          (setq success t))
+                      (unless success
+                        (let ((inhibit-quit t)
+                              (inhibit-read-only t))
+                          (dolist (s (magit-section-lineage section t))
+                            (when (markerp (oref s end))
+                              (set-marker-insertion-type (oref s end) nil)))
+                          (dolist (child (oref section children))
+                            (magit-map-sections
+                             (lambda (s)
+                               (when (markerp (oref s start))
+                                 (set-marker (oref s start) nil))
+                               (when (markerp (oref s content))
+                                 (set-marker (oref s content) nil))
+                               (when (markerp (oref s end))
+                                 (set-marker (oref s end) nil)))
+                             child))
+                          (let ((end-pos (if (markerp (oref section end))
+                                             (marker-position (oref section end))
+                                           (point))))
+                            (when (and end-pos (> end-pos pos))
+                              (delete-region pos end-pos)))
+                          (oset section children nil)
+                          (oset section content nil)
+                          (oset section header old-header)
+                          (oset section binary old-binary)
+                          (oset section washer #'guarded)
+                          (oset section hidden t)))))))
+      (oset section washer #'guarded))))
+
 (defun magit-diff--insert-lazy-files (cached)
   (let ((entries (magit-diff--parse-raw-entries cached)))
     (if (not entries)
@@ -3740,7 +3785,8 @@ It the SECTION has a different type, then do nothing."
                   "\n")
                 (let ((sec magit-insert-section--current))
                   (magit-insert-section-body
-                    (magit-diff--wash-lazy-file sec cached file orig))))))))
+                    (magit-diff--wash-lazy-file sec cached file orig))
+                  (magit-diff--guard-lazy-washer sec)))))))
       (insert ?\n))))
 
 (defun magit-insert-unstaged-changes ()
