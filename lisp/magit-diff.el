@@ -3645,6 +3645,169 @@ It the SECTION has a different type, then do nothing."
               (push (list status submodule path1 path2) entries))))
         (nreverse entries)))))
 
+(defconst magit-diff--lazy-batch-max-files 32)
+(defconst magit-diff--lazy-batch-max-bytes 1048576)
+(defvar-local magit-diff--lazy-next nil)
+(defvar-local magit-diff--lazy-batch nil)
+
+(defun magit-diff--lazy-file-stat (path)
+  "Return (MTIME SIZE INODE) for local PATH, ignoring atime, or nil."
+  (when-let ((attr (file-attributes path 'integer)))
+    (list (file-attribute-modification-time attr)
+          (file-attribute-size attr)
+          (file-attribute-inode-number attr))))
+
+(defun magit-diff--lazy-git-stamp (cached)
+  "Return stat stamp of local Git state affecting lazy diffs, or nil."
+  (when (and (not (file-remote-p default-directory))
+             (file-directory-p ".git")
+             (file-regular-p ".git/index")
+             (not (file-symlink-p ".git"))
+             (not (file-symlink-p ".git/index"))
+             (not (file-exists-p ".git/reftable"))
+             (not (seq-some #'getenv '("GIT_DIR" "GIT_WORK_TREE"
+                                       "GIT_COMMON_DIR" "GIT_INDEX_FILE"
+                                       "GIT_OBJECT_DIRECTORY"))))
+    (let* ((head (and cached (ignore-errors (magit-file-line ".git/HEAD"))))
+           (ref (and head
+                     (string-prefix-p "ref: refs/heads/" head)
+                     (not (string-search ".." head))
+                     (concat ".git/" (substring head 5)))))
+      (when (or (not cached) ref
+                (and head (string-match-p "\\`[0-9a-f]\\{40,64\\}\\'" head)))
+        (let ((file-name-handler-alist nil))
+          (mapcar (lambda (f)
+                    (let ((abs (expand-file-name f)))
+                      (cons abs (magit-diff--lazy-file-stat abs))))
+                  (append '(".git/index" ".git/config"
+                            ".git/info/attributes" ".gitattributes")
+                          (and cached '(".git/HEAD" ".git/packed-refs"))
+                          (and ref (list ref)))))))))
+
+(defun magit-diff--lazy-stamp-valid-p (stamp)
+  "Return non-nil if every (ABS-PATH . STAT) in STAMP is unchanged."
+  (let ((file-name-handler-alist nil)
+        (ok t))
+    (while (and stamp ok)
+      (let ((entry (pop stamp)))
+        (unless (equal (magit-diff--lazy-file-stat (car entry)) (cdr entry))
+          (setq ok nil))))
+    ok))
+
+(defun magit-diff--lazy-batch-eligible-path-p (file)
+  "Return non-nil if FILE has a plain ASCII path safe for unquoted diff headers."
+  (and (stringp file)
+       (> (length file) 0)
+       (not (string-match-p "[^[:ascii:]]\\|[\"\n\t\r\\\\]" file))))
+
+(defun magit-diff--take-lazy-patch (section cached file orig ita-arg)
+  "Return a cached or batch-prefetched patch for SECTION, or nil.
+On a first or non-sequential TAB, return nil so only FILE is queried.
+On a sequential TAB (expanding the immediately following file section),
+read up to `magit-diff--lazy-batch-max-files' consecutive unwashed
+siblings in one `git diff' call and cache up to
+`magit-diff--lazy-batch-max-bytes' for subsequent sequential TABs."
+  (let* ((parent (oref section parent))
+         (siblings (and parent (oref parent children)))
+         (tail (memq section siblings))
+         (next-sec (cadr tail))
+         (sequential (and section (eq section magit-diff--lazy-next)))
+         (batch magit-diff--lazy-batch))
+    (setq magit-diff--lazy-next next-sec)
+    (cond
+      ;; 1. Hit in active sequential batch cache
+      ((and sequential batch
+            (eq (nth 0 batch) cached)
+            (magit-diff--lazy-stamp-valid-p (nth 1 batch)))
+       (let* ((ht (nth 2 batch))
+              (entry (gethash file ht)))
+         (remhash file ht)
+         (when (zerop (hash-table-count ht))
+           (setq magit-diff--lazy-batch nil))
+         (if (and entry
+                  (or cached
+                      (equal (cdr entry) (magit-diff--lazy-file-stat file))))
+             (car entry)
+           ;; Entry missing or working-tree file changed; drop remainder.
+           (setq magit-diff--lazy-batch nil)
+           nil)))
+      ;; 2. Sequential TAB miss: prefetch a bounded window of consecutive siblings
+      (t
+       (setq magit-diff--lazy-batch nil)
+       (when (and sequential
+                  (not magit--refreshing-buffer-p)
+                  (not orig)
+                  (magit-diff--lazy-batch-eligible-path-p file))
+         (let ((files (list file))
+               (count 1)
+               (rest (cdr tail)))
+           (while (and rest (< count magit-diff--lazy-batch-max-files))
+             (let ((s (pop rest)))
+               (if (and (eq (oref s type) 'file)
+                        (oref s washer)
+                        (not (oref s source))
+                        (magit-diff--lazy-batch-eligible-path-p (oref s value)))
+                   (progn
+                     (push (oref s value) files)
+                     (setq count (1+ count)))
+                 (setq rest nil))))
+           (setq files (nreverse files))
+           (when-let* ((_ (cdr files))
+                       (stamp (magit-diff--lazy-git-stamp cached)))
+             (let ((diff-args magit-buffer-diff-args)
+                   (gargs (if (magit-git-version>= "2.15.0")
+                              (cons "--no-optional-locks"
+                                    magit-git-global-arguments)
+                            magit-git-global-arguments))
+                   (fstats (unless cached
+                             (let ((st (make-hash-table :test #'equal)))
+                               (dolist (f files)
+                                 (puthash f (magit-diff--lazy-file-stat f) st))
+                               st)))
+                   (hdr-to-file (make-hash-table :test #'equal))
+                   (parsed (make-hash-table :test #'equal)))
+               (dolist (f files)
+                 (puthash (concat "diff --git " f " " f "\n") f hdr-to-file))
+               (with-temp-buffer
+                 (let ((magit-git-global-arguments gargs))
+                   (when (and (zerop (magit-git-insert
+                                      "diff" (and cached "--cached") ita-arg
+                                      diff-args "--no-prefix"
+                                      "--" files))
+                              (magit-diff--lazy-stamp-valid-p stamp))
+                     (goto-char (point-min))
+                     (while (looking-at "^diff --git ")
+                       (let* ((start (point))
+                              (hdr (buffer-substring-no-properties
+                                    start (min (point-max) (1+ (pos-eol)))))
+                              (fname (gethash hdr hdr-to-file)))
+                         (forward-line 1)
+                         (if (re-search-forward "^diff --git " nil 'move)
+                             (goto-char (match-beginning 0))
+                           (goto-char (point-max)))
+                         (when fname
+                           (puthash fname
+                                    (buffer-substring-no-properties start (point))
+                                    parsed)))))))
+               (when-let ((cur-patch (gethash file parsed)))
+                 (when (or cached
+                           (equal (gethash file fstats)
+                                  (magit-diff--lazy-file-stat file)))
+                   (remhash file parsed)
+                   (let ((cache-ht (make-hash-table :test #'equal))
+                         (total-bytes 0))
+                     (dolist (f (cdr files))
+                       (when-let ((p (gethash f parsed)))
+                         (let ((nb (+ total-bytes (string-bytes p))))
+                           (when (<= nb magit-diff--lazy-batch-max-bytes)
+                             (setq total-bytes nb)
+                             (puthash f (cons p (and fstats (gethash f fstats)))
+                                      cache-ht)))))
+                     (when (> (hash-table-count cache-ht) 0)
+                       (setq magit-diff--lazy-batch
+                             (list cached stamp cache-ht))))
+                   cur-patch))))))))))
+
 (defun magit-diff--wash-lazy-file (section cached file orig)
   (let ((magit-git-global-arguments
          (remove "--literal-pathspecs" magit-git-global-arguments))
@@ -3654,10 +3817,13 @@ It the SECTION has a different type, then do nothing."
                    "--ita-visible-in-index"))
         (beg (point))
         (binary nil))
-    (magit-git-insert
-     "diff" (and cached "--cached") ita-arg
-     magit-buffer-diff-args "--no-prefix" "--"
-     (if orig (list orig file) (list file)))
+    (if-let ((patch (magit-diff--take-lazy-patch
+                     section cached file orig ita-arg)))
+        (insert patch)
+      (magit-git-insert
+       "diff" (and cached "--cached") ita-arg
+       magit-buffer-diff-args "--no-prefix" "--"
+       (if orig (list orig file) (list file))))
     (let ((end (point)))
       (when (> end beg)
         (save-restriction
@@ -3752,6 +3918,8 @@ so pressing TAB remains retryable."
       (oset section washer #'guarded))))
 
 (defun magit-diff--insert-lazy-files (cached)
+  (setq magit-diff--lazy-next nil
+        magit-diff--lazy-batch nil)
   (let ((entries (magit-diff--parse-raw-entries cached)))
     (if (not entries)
         (magit-cancel-section)
