@@ -1050,6 +1050,7 @@ window."
 
 (defvar magit-inhibit-refresh nil)
 (defvar magit--incremental-stage-refresh nil)
+(defvar magit--incremental-stage-files nil)
 (defvar-local magit--refresh-needed nil)
 (defvar magit--dirty-status-buffers nil)
 

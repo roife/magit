@@ -666,7 +666,8 @@ non-nil, fall back to a single `git rev-parse' invocation."
               i (1+ i))))
     pos))
 
-(defun magit-status--parse-porcelain-v2 (output untracked-mode ign-sub)
+(defun magit-status--parse-porcelain-v2
+    (output untracked-mode ign-sub &optional incomplete)
   (let ((records (split-string output "\0"))
         oid head upstream ahead behind stash-count
         untracked staged unstaged)
@@ -731,12 +732,20 @@ non-nil, fall back to a single `git rev-parse' invocation."
           :stash-count (or stash-count 0)
           :untracked-mode untracked-mode
           :ignore-submodules ign-sub
+          :complete (not incomplete)
           :untracked (nreverse untracked)
           :staged (nreverse staged)
           :unstaged (nreverse unstaged))))
 
+(defvar-local magit--status-last-v2 nil
+  "Last parsed porcelain-v2 snapshot for this `magit-status-mode' buffer.")
+(put 'magit--status-last-v2 'permanent-local t)
+
 (defun magit-status--seed-porcelain-v2 (v2)
   (when (and v2 magit--refresh-cache)
+    (when (and (derived-mode-p 'magit-status-mode)
+               (plist-get v2 :complete))
+      (setq magit--status-last-v2 v2))
     (magit--refresh-cache-put
      (list default-directory 'magit-porcelain-v2) v2)
     (let ((oid (plist-get v2 :oid))
@@ -761,16 +770,19 @@ non-nil, fall back to a single `git rev-parse' invocation."
                '("rev-parse" "--verify" "refs/stash"))
          nil)))))
 
-(defun magit-status--porcelain-v2-args (untracked-mode ign-sub branch-p)
-  (delq nil
-        (list "status" "--porcelain=v2" "-z"
-              (and branch-p "--branch")
-              (and branch-p "--show-stash")
-              (pcase untracked-mode
-                ('no     "-uno")
-                ('all    "-uall")
-                (_       "-unormal"))
-              ign-sub)))
+(defun magit-status--porcelain-v2-args
+    (untracked-mode ign-sub branch-p &optional no-renames files)
+  (nconc (delq nil
+               (list "status" "--porcelain=v2" "-z"
+                     (and branch-p "--branch")
+                     (and branch-p "--show-stash")
+                     (and no-renames "--no-renames")
+                     (pcase untracked-mode
+                       ('no     "-uno")
+                       ('all    "-uall")
+                       (_       "-unormal"))
+                     ign-sub))
+         (and files (cons "--" files))))
 
 (defvar-local magit--status-last-untracked-mode nil)
 (put 'magit--status-last-untracked-mode 'permanent-local t)
@@ -1613,14 +1625,189 @@ Return non-nil if an async refresh was started, nil to fall back to sync."
           (setq i (1+ i)))))
     (and ok fns (nreverse fns))))
 
+(defun magit-status--v2-entry-path (entry)
+  (or (nth 3 entry) (nth 2 entry)))
+
+(defun magit-status--can-scope-incremental-p (last-v2 files untracked-mode ign-sub)
+  "Return non-nil if FILES can be refreshed via path-scoped `git status'.
+Falls back to a full incremental scan for directories, renames,
+conflicts, submodules, or potential staged rename pairs."
+  (when (and last-v2
+             (plist-get last-v2 :complete)
+             (eq (plist-get last-v2 :untracked-mode) untracked-mode)
+             (equal (plist-get last-v2 :ignore-submodules) ign-sub)
+             files
+             (listp files)
+             (<= (length files) 32))
+    (let ((ok t)
+          (files-ht (make-hash-table :test #'equal))
+          (untracked (plist-get last-v2 :untracked))
+          (staged (plist-get last-v2 :staged))
+          (unstaged (plist-get last-v2 :unstaged))
+          (staged-has-del nil)
+          (staged-has-add nil)
+          (file-may-add nil)
+          (file-may-del nil))
+      (dolist (f files)
+        (if (or (not (stringp f))
+                (zerop (length f))
+                (string-suffix-p "/" f))
+            (setq ok nil)
+          (puthash f t files-ht)))
+      ;; Reject files inside or overlapping collapsed untracked dirs.
+      (when ok
+        (dolist (u untracked)
+          (when ok
+            (cond
+              ((string-suffix-p "/" u)
+               (dolist (f files)
+                 (when (or (string-prefix-p u f)
+                           (string-prefix-p f u))
+                   (setq ok nil))))
+              ((gethash u files-ht)
+               (setq file-may-add t))))))
+      ;; Check staged/unstaged entries for renames, conflicts, submodules,
+      ;; and potential rename partners.
+      (when ok
+        (dolist (e staged)
+          (when ok
+            (pcase-let ((`(,st ,sub ,p1 ,p2) e))
+              (let ((in-set (or (gethash p1 files-ht)
+                                (and p2 (gethash p2 files-ht)))))
+                (cond
+                  ((and in-set (or p2 sub (string-search "U" st)))
+                   (setq ok nil))
+                  ((not in-set)
+                   (when (equal st "D") (setq staged-has-del t))
+                   (when (equal st "A") (setq staged-has-add t)))
+                  (t
+                   (when (equal st "D") (setq file-may-del t))
+                   (when (equal st "A") (setq file-may-add t))))))))
+        (dolist (e unstaged)
+          (when ok
+            (pcase-let ((`(,st ,sub ,p1 ,p2) e))
+              (when (or (gethash p1 files-ht)
+                        (and p2 (gethash p2 files-ht)))
+                (if (or p2 sub (string-search "U" st))
+                    (setq ok nil)
+                  (when (equal st "D") (setq file-may-del t))
+                  (when (equal st "A") (setq file-may-add t)))))))
+        (when (or (and file-may-add staged-has-del)
+                  (and file-may-del staged-has-add))
+          (setq ok nil)))
+      ok)))
+
+(defun magit-status--merge-scoped-v2 (last-v2 scoped-v2 files)
+  "Patch LAST-V2 with path-scoped SCOPED-V2 results for FILES.
+Return updated complete v2 plist, or nil if a rename/conflict/submodule
+requires falling back to a full status scan."
+  (let ((ok t)
+        (files-ht (make-hash-table :test #'equal))
+        (staged-other-del nil)
+        (staged-other-add nil)
+        (new-staged-del nil)
+        (new-staged-add nil))
+    (dolist (f files)
+      (puthash f t files-ht))
+    (dolist (e (plist-get scoped-v2 :staged))
+      (pcase-let ((`(,st ,sub ,_p1 ,p2) e))
+        (when (or p2 sub (string-search "U" st))
+          (setq ok nil))
+        (when (equal st "D") (setq new-staged-del t))
+        (when (equal st "A") (setq new-staged-add t))))
+    (dolist (e (plist-get scoped-v2 :unstaged))
+      (pcase-let ((`(,st ,sub ,_p1 ,p2) e))
+        (when (or p2 sub (string-search "U" st))
+          (setq ok nil))))
+    (when (and ok (or new-staged-del new-staged-add))
+      (dolist (e (plist-get last-v2 :staged))
+        (pcase-let ((`(,st ,_sub ,p1 ,p2) e))
+          (unless (or (gethash p1 files-ht)
+                      (and p2 (gethash p2 files-ht)))
+            (when (equal st "D") (setq staged-other-del t))
+            (when (equal st "A") (setq staged-other-add t)))))
+      (when (or (and new-staged-add staged-other-del)
+                (and new-staged-del staged-other-add))
+        (setq ok nil)))
+    (when ok
+      (let* ((kept-untracked
+              (cl-remove-if (##gethash % files-ht)
+                            (plist-get last-v2 :untracked)))
+             (kept-staged
+              (cl-remove-if (lambda (e)
+                              (or (gethash (nth 2 e) files-ht)
+                                  (and (nth 3 e)
+                                       (gethash (nth 3 e) files-ht))))
+                            (plist-get last-v2 :staged)))
+             (kept-unstaged
+              (cl-remove-if (lambda (e)
+                              (or (gethash (nth 2 e) files-ht)
+                                  (and (nth 3 e)
+                                       (gethash (nth 3 e) files-ht))))
+                            (plist-get last-v2 :unstaged)))
+             (new-untracked
+              (sort (nconc kept-untracked
+                           (copy-sequence (plist-get scoped-v2 :untracked)))
+                    #'string<))
+             (new-staged
+              (sort (nconc kept-staged
+                           (copy-sequence (plist-get scoped-v2 :staged)))
+                    (lambda (a b)
+                      (string< (magit-status--v2-entry-path a)
+                               (magit-status--v2-entry-path b)))))
+             (new-unstaged
+              (sort (nconc kept-unstaged
+                           (copy-sequence (plist-get scoped-v2 :unstaged)))
+                    (lambda (a b)
+                      (string< (magit-status--v2-entry-path a)
+                               (magit-status--v2-entry-path b))))))
+        (list :oid (plist-get last-v2 :oid)
+              :head (plist-get last-v2 :head)
+              :upstream (plist-get last-v2 :upstream)
+              :ahead (plist-get last-v2 :ahead)
+              :behind (plist-get last-v2 :behind)
+              :stash-count (plist-get last-v2 :stash-count)
+              :untracked-mode (plist-get last-v2 :untracked-mode)
+              :ignore-submodules (plist-get last-v2 :ignore-submodules)
+              :complete t
+              :untracked new-untracked
+              :staged new-staged
+              :unstaged new-unstaged)))))
+
+(defun magit-status--update-last-v2-files (v2)
+  "Update `magit--status-last-v2' file lists while preserving branch metadata."
+  (let ((prev magit--status-last-v2))
+    (setq magit--status-last-v2
+          (list :oid (or (plist-get v2 :oid) (plist-get prev :oid))
+                :head (or (plist-get v2 :head) (plist-get prev :head))
+                :upstream (or (plist-get v2 :upstream) (plist-get prev :upstream))
+                :ahead (or (plist-get v2 :ahead) (plist-get prev :ahead))
+                :behind (or (plist-get v2 :behind) (plist-get prev :behind))
+                :stash-count (or (plist-get prev :stash-count)
+                                 (plist-get v2 :stash-count))
+                :untracked-mode (plist-get v2 :untracked-mode)
+                :ignore-submodules (plist-get v2 :ignore-submodules)
+                :complete (plist-get v2 :complete)
+                :untracked (plist-get v2 :untracked)
+                :staged (plist-get v2 :staged)
+                :unstaged (plist-get v2 :unstaged)))))
+
 (defun magit-status--prefetch-incremental (untracked-mode)
-  "Run lock-free porcelain=v2 and visible file diffs in one parallel wave."
+  "Run lock-free porcelain=v2 and visible file diffs in one parallel wave.
+When `magit--incremental-stage-files' specifies a bounded list of
+changed paths and `magit--status-last-v2' is complete, query only
+those paths in O(1) time and patch the cached snapshot in place."
   (when (and (not (magit-bare-repo-p))
              (magit-git-version>= "2.15.0"))
     (let* ((ign-sub (seq-find (##string-prefix-p "--ignore-submodules=" %)
                               magit-buffer-diff-args))
+           (scoped-files
+            (and (magit-status--can-scope-incremental-p
+                  magit--status-last-v2 magit--incremental-stage-files
+                  untracked-mode ign-sub)
+                 magit--incremental-stage-files))
            (status-args (magit-status--porcelain-v2-args
-                         untracked-mode ign-sub nil))
+                         untracked-mode ign-sub nil nil scoped-files))
            (no-lock-gargs (cons "--no-optional-locks"
                                 magit-git-global-arguments))
            (no-lit (remove "--literal-pathspecs" magit-git-global-arguments))
@@ -1664,9 +1851,33 @@ Return non-nil if an async refresh was started, nil to fall back to sync."
         (cond
           ((eq key 'status)
            (when (zerop exit)
-             (magit--refresh-cache-put
-              (list default-directory 'magit-porcelain-v2)
-              (magit-status--parse-porcelain-v2 out untracked-mode ign-sub))))
+             (let ((parsed (magit-status--parse-porcelain-v2
+                            out untracked-mode ign-sub)))
+               (if scoped-files
+                   (if-let ((merged (magit-status--merge-scoped-v2
+                                     magit--status-last-v2 parsed scoped-files)))
+                       (progn
+                         (setq magit--status-last-v2 merged)
+                         (magit--refresh-cache-put
+                          (list default-directory 'magit-porcelain-v2)
+                          merged))
+                     ;; Fallback: scoped result detected rename/conflict
+                     (let* ((full-args (magit-status--porcelain-v2-args
+                                        untracked-mode ign-sub nil))
+                            (full-res (car (magit--run-git-parallel
+                                            (list (list 'status full-args
+                                                        no-lock-gargs))))))
+                       (when (and full-res (zerop (cadr full-res)))
+                         (let ((full-v2 (magit-status--parse-porcelain-v2
+                                         (cddr full-res) untracked-mode ign-sub)))
+                           (magit-status--update-last-v2-files full-v2)
+                           (magit--refresh-cache-put
+                            (list default-directory 'magit-porcelain-v2)
+                            full-v2)))))
+                 (magit-status--update-last-v2-files parsed)
+                 (magit--refresh-cache-put
+                  (list default-directory 'magit-porcelain-v2)
+                  parsed)))))
           ((and (consp key) (eq (car key) 'git-insert) (zerop exit))
            (magit--refresh-cache-put
             (list default-directory 'magit-git-insert (cdr key))

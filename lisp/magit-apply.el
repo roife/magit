@@ -53,6 +53,7 @@
 (declare-function magit-checkout-stage "magit-merge" (file arg))
 (declare-function magit-checkout-read-stage "magit-merge" (file))
 (defvar auto-revert-verbose)
+(defvar magit--status-last-v2)
 ;; For `magit-stage-untracked'
 (declare-function magit-submodule-add-1 "magit-submodule"
                   (url &optional path name args))
@@ -248,7 +249,9 @@ adjusted as \"@@ -10,6 +10,7 @@\" and \"@@ -18,6 +19,7 @@\"."
            "--ignore-space-change" "-")))
       (unless magit-inhibit-refresh
         (magit-run-after-apply-functions files command)
-        (magit-refresh)))))
+        (let ((magit--incremental-stage-files
+               (or magit--incremental-stage-files files)))
+          (magit-refresh))))))
 
 (defun magit-apply--get-selection (&optional noerror)
   (or (magit-region-sections '(hunk file module) t)
@@ -363,7 +366,11 @@ With prefix argument FORCE, offer ignored files for completion."
              choices nil t nil nil default)
             current-prefix-arg)))
   (magit-with-toplevel
-    (magit-stage-1 (and force "--force") files)))
+    (let ((magit--incremental-stage-refresh
+           (or magit--incremental-stage-refresh
+               (and magit-stage-incremental-refresh
+                    (derived-mode-p 'magit-status-mode)))))
+      (magit-stage-1 (and force "--force") files))))
 
 ;;;###autoload
 (defun magit-stage-modified (&optional all)
@@ -384,7 +391,9 @@ ignored) files."
 
 (defun magit-stage-1 (arg &optional files)
   (magit-run-before-change-functions files "stage")
-  (magit-run-git "add" arg (if files (cons "--" files) "."))
+  (let ((magit--incremental-stage-files
+         (or magit--incremental-stage-files files)))
+    (magit-run-git "add" arg (if files (cons "--" files) ".")))
   (when magit-auto-revert-mode
     (mapc #'magit-turn-on-auto-revert-mode-if-desired files))
   (magit-run-after-apply-functions files "stage"))
@@ -405,8 +414,10 @@ ignored) files."
       (setq magit--incremental-stage-refresh nil))
     (magit-run-before-change-functions files "stage")
     (when plain
-      (magit-run-git "add" (and intent "--intent-to-add")
-                     "--" plain)
+      (let ((magit--incremental-stage-files
+             (unless repos (or magit--incremental-stage-files plain))))
+        (magit-run-git "add" (and intent "--intent-to-add")
+                       "--" plain))
       (when magit-auto-revert-mode
         (mapc #'magit-turn-on-auto-revert-mode-if-desired plain)))
     (dolist (repo repos)
@@ -492,13 +503,22 @@ ignored) files."
       (list (magit-completing-read-multiple "Unstage file,s: " choices
                                             nil t nil nil default))))
   (magit-with-toplevel
-    (magit-unstage-1 files)))
+    (let ((magit--incremental-stage-refresh
+           (or magit--incremental-stage-refresh
+               (and magit-stage-incremental-refresh
+                    (derived-mode-p 'magit-status-mode)))))
+      (magit-unstage-1 files))))
 
 (defun magit-unstage-1 (files)
   (magit-run-before-change-functions files "unstage")
-  (if (magit-no-commit-p)
-      (magit-run-git "rm" "--cached" "--" files)
-    (magit-run-git "reset" "HEAD" "--" files))
+  (let ((magit--incremental-stage-files
+         (or magit--incremental-stage-files files))
+        (has-commit (and (derived-mode-p 'magit-status-mode)
+                         (bound-and-true-p magit--status-last-v2)
+                         (plist-get magit--status-last-v2 :oid))))
+    (if (and (not has-commit) (magit-no-commit-p))
+        (magit-run-git "rm" "--cached" "--" files)
+      (magit-run-git "reset" "HEAD" "--" files)))
   (magit-run-after-apply-functions files "unstage"))
 
 (defun magit-unstage-intent (files)
