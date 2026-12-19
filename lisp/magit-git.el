@@ -728,74 +728,53 @@ insert the run command and stderr into the process buffer."
 (declare-function magit--process-coding-system "magit-process" ())
 (declare-function magit-process-environment "magit-process" ())
 
-(defun magit--run-git-parallel (specs)
+(defun magit--run-git-parallel (specs &optional max-concurrency)
   "Run read-only Git commands SPECS in parallel and return an alist.
-Each element of SPECS has the form (KEY ARGS &optional GLOBAL-ARGS),
-where ARGS is a list of Git arguments and GLOBAL-ARGS overrides
-`magit-git-global-arguments' when non-nil.  Return an alist of
-\(KEY EXIT-CODE . STDOUT-STRING).  Only uses parallel processes on
-local directories when `magit-git-debug' and
+Each element of SPECS has the form (KEY ARGS &optional GLOBAL-ARGS DIR),
+where ARGS is a list of Git arguments, GLOBAL-ARGS overrides
+`magit-git-global-arguments' when non-nil, and DIR overrides
+`default-directory' when non-nil.  When MAX-CONCURRENCY is a positive
+integer, at most that many Git processes run concurrently.
+Return an alist of (KEY EXIT-CODE . STDOUT-STRING).  Only uses
+parallel processes on local directories when `magit-git-debug' and
 `magit-process-record-invocations' are nil."
   (when specs
     (if (or (file-remote-p default-directory)
             magit-git-debug
             magit-process-record-invocations)
         (mapcar (lambda (spec)
-                  (pcase-let* ((`(,key ,args ,gargs) spec)
+                  (pcase-let* ((`(,key ,args ,gargs ,dir) spec)
+                               (default-directory (or dir default-directory))
                                (magit-git-global-arguments
                                 (or gargs magit-git-global-arguments)))
                     (magit--with-temp-process-buffer
                       (let ((exit (magit-process-git (list t nil) args)))
                         (cons key (cons exit (buffer-string)))))))
                 specs)
-      (let* ((exe (magit-git-executable))
-             (process-environment (magit-process-environment))
-             (coding (magit--process-coding-system))
-             (err-buf (generate-new-buffer " *magit-prefetch-err*" t))
-             (entries nil))
+      (let* ((done nil)
+             (res nil)
+             (cancel (magit--run-git-parallel-async
+                      specs
+                      (lambda (out)
+                        (setq res out
+                              done t))
+                      max-concurrency)))
         (unwind-protect
             (progn
-              (dolist (spec specs)
-                (pcase-let* ((`(,key ,args ,gargs) spec)
-                             (magit-git-global-arguments
-                              (or gargs magit-git-global-arguments))
-                             (full-args (magit-process-git-arguments args))
-                             (buf (generate-new-buffer " *magit-prefetch*" t))
-                             (proc (make-process
-                                    :name (format "magit-prefetch-%s" key)
-                                    :buffer buf
-                                    :command (cons exe full-args)
-                                    :connection-type 'pipe
-                                    :coding coding
-                                    :stderr err-buf
-                                    :noquery t
-                                    :sentinel #'ignore)))
-                  (push (list key proc buf) entries)))
-              (dolist (entry entries)
-                (let ((proc (nth 1 entry)))
-                  (while (process-live-p proc)
-                    (accept-process-output proc 0.05))))
-              (mapcar (lambda (entry)
-                        (pcase-let ((`(,key ,proc ,buf) entry))
-                          (cons key
-                                (cons (process-exit-status proc)
-                                      (with-current-buffer buf
-                                        (buffer-string))))))
-                      (nreverse entries)))
-          (dolist (entry entries)
-            (when (process-live-p (nth 1 entry))
-              (delete-process (nth 1 entry)))
-            (when (buffer-live-p (nth 2 entry))
-              (kill-buffer (nth 2 entry))))
-          (when (buffer-live-p err-buf)
-            (kill-buffer err-buf)))))))
+              (while (not done)
+                (accept-process-output nil 0.005))
+              res)
+          (unless done
+            (funcall cancel)))))))
 
-(defun magit--run-git-parallel-async (specs callback)
+(defun magit--run-git-parallel-async (specs callback &optional max-concurrency)
   "Run read-only Git commands SPECS concurrently without blocking.
-Each element of SPECS has the form (KEY ARGS &optional GLOBAL-ARGS).
-Invoke CALLBACK with an alist of (KEY EXIT-CODE . STDOUT-STRING)
-once all processes have exited.  Return a zero-argument cancel
-function that terminates remaining processes and cleans up buffers."
+Each element of SPECS has the form (KEY ARGS &optional GLOBAL-ARGS DIR).
+When MAX-CONCURRENCY is a positive integer, at most that many Git
+processes run at once.  Invoke CALLBACK with an alist of
+\(KEY EXIT-CODE . STDOUT-STRING) once all processes have exited.
+Return a zero-argument cancel function that terminates remaining
+processes and cleans up buffers."
   (if (null specs)
       (progn (funcall callback nil) #'ignore)
     (let* ((exe (magit-git-executable))
@@ -804,14 +783,20 @@ function that terminates remaining processes and cleans up buffers."
            (err-buf (generate-new-buffer " *magit-async-err*" t))
            (count (length specs))
            (remaining count)
+           (limit (if (and (integerp max-concurrency) (> max-concurrency 0))
+                      (min max-concurrency count)
+                    count))
            (results (make-vector count nil))
+           (queue nil)
            (procs nil)
            (bufs nil)
            (cancelled nil)
+           (done-fired nil)
            (cancel
             (lambda ()
               (unless cancelled
-                (setq cancelled t)
+                (setq cancelled t
+                      queue nil)
                 (dolist (p procs)
                   (set-process-sentinel p #'ignore)
                   (when (process-live-p p)
@@ -819,50 +804,76 @@ function that terminates remaining processes and cleans up buffers."
                 (dolist (b bufs)
                   (when (buffer-live-p b)
                     (kill-buffer b)))
+                (setq procs nil
+                      bufs nil)
                 (when (buffer-live-p err-buf)
-                  (kill-buffer err-buf)))))
-           (idx 0))
-      (condition-case err
-          (dolist (spec specs)
-            (pcase-let* ((`(,key ,args ,gargs) spec)
-                         (slot idx)
-                         (magit-git-global-arguments
-                          (or gargs magit-git-global-arguments))
-                         (full-args (magit-process-git-arguments args))
-                         (buf (generate-new-buffer " *magit-async*" t))
-                         (proc (make-process
-                                :name (format "magit-async-%s" key)
-                                :buffer buf
-                                :command (cons exe full-args)
-                                :connection-type 'pipe
-                                :coding coding
-                                :stderr err-buf
-                                :noquery t
-                                :sentinel
-                                (lambda (p _event)
-                                  (when (and (not cancelled)
-                                             (not (process-live-p p)))
-                                    (aset results slot
-                                          (cons key
-                                                (cons (process-exit-status p)
-                                                      (if (buffer-live-p buf)
-                                                          (with-current-buffer buf
-                                                            (buffer-string))
-                                                        ""))))
-                                    (when (buffer-live-p buf)
-                                      (kill-buffer buf))
-                                    (setq remaining (1- remaining))
-                                    (when (zerop remaining)
-                                      (when (buffer-live-p err-buf)
-                                        (kill-buffer err-buf))
-                                      (funcall callback
-                                               (append results nil))))))))
-              (push proc procs)
-              (push buf bufs)
-              (setq idx (1+ idx))))
-        (error
-         (funcall cancel)
-         (signal (car err) (cdr err))))
+                  (kill-buffer err-buf))))))
+      (let ((idx 0))
+        (dolist (spec specs)
+          (push (cons idx spec) queue)
+          (setq idx (1+ idx))))
+      (setq queue (nreverse queue))
+      (cl-labels
+          ((maybe-finish ()
+             (when (and (not cancelled) (not done-fired) (zerop remaining))
+               (setq done-fired t)
+               (when (buffer-live-p err-buf)
+                 (kill-buffer err-buf))
+               (funcall callback (append results nil))))
+           (fill-pool ()
+             (while (and (not cancelled) queue (< (length procs) limit))
+               (let* ((item (pop queue))
+                      (slot (car item))
+                      (spec (cdr item)))
+                 (pcase-let* ((`(,key ,args ,gargs ,dir) spec)
+                              (default-directory (or dir default-directory))
+                              (magit-git-global-arguments
+                               (or gargs magit-git-global-arguments))
+                              (full-args (magit-process-git-arguments args))
+                              (buf (generate-new-buffer " *magit-async*" t)))
+                   (condition-case nil
+                       (let ((proc
+                              (make-process
+                               :name (format "magit-async-%s" key)
+                               :buffer buf
+                               :command (cons exe full-args)
+                               :connection-type 'pipe
+                               :coding coding
+                               :stderr err-buf
+                               :noquery t
+                               :sentinel
+                               (lambda (p _event)
+                                 (when (and (not cancelled)
+                                            (not (process-live-p p)))
+                                   (aset results slot
+                                         (cons key
+                                               (cons (process-exit-status p)
+                                                     (if (buffer-live-p buf)
+                                                         (with-current-buffer buf
+                                                           (buffer-string))
+                                                       ""))))
+                                   (when (buffer-live-p buf)
+                                     (kill-buffer buf))
+                                   (setq procs (delq p procs)
+                                         bufs  (delq buf bufs)
+                                         remaining (1- remaining))
+                                   (fill-pool)
+                                   (maybe-finish))))))
+                         (push proc procs)
+                         (push buf bufs))
+                     (error
+                      (when (buffer-live-p buf)
+                        (kill-buffer buf))
+                      (aset results slot (cons key (cons 1 "")))
+                      (setq remaining (1- remaining))))))))
+           )
+        (condition-case err
+            (progn
+              (fill-pool)
+              (maybe-finish))
+          (error
+           (funcall cancel)
+           (signal (car err) (cdr err)))))
       cancel)))
 
 (defun magit-git-string (&rest args)

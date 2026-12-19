@@ -3589,6 +3589,36 @@ It the SECTION has a different type, then do nothing."
 (magit-define-section-jumper magit-jump-to-unstaged
   "Unstaged changes" unstaged nil magit-insert-unstaged-changes)
 
+(defun magit-diff--submodule-format ()
+  "Return effective submodule diff format: `short', `log', or string."
+  (or (and-let* ((arg (seq-find (##string-prefix-p "--submodule" %)
+                                magit-buffer-diff-args)))
+        (cond ((equal arg "--submodule") 'log)
+              ((string-prefix-p "--submodule=" arg)
+               (pcase (substring arg 12)
+                 ("short" 'short)
+                 ("log" 'log)
+                 (other other)))))
+      (pcase (magit-get "diff.submodule")
+        ((or 'nil "" "short") 'short)
+        ("log" 'log)
+        (other other))))
+
+(defun magit-diff--pure-dirty-submodule-p (cached status sub sub-fmt)
+  "Return non-nil if entry can be rendered without running `git diff'.
+True for unstaged modified submodules under `diff.submodule=log'
+whose porcelain-v2 state indicates worktree dirtiness with no
+commit change (`S.M.', `S..U', `S.MU')."
+  (and (not cached)
+       (eq sub-fmt 'log)
+       (equal status "M")
+       (stringp sub)
+       (= (length sub) 4)
+       (eq (aref sub 0) ?S)
+       (eq (aref sub 1) ?.)
+       (or (eq (aref sub 2) ?M)
+           (eq (aref sub 3) ?U))))
+
 (defun magit-diff--use-lazy-file-diffs-p ()
   (and magit-status-lazy-file-diffs
        (derived-mode-p 'magit-status-mode)
@@ -3737,7 +3767,8 @@ siblings in one `git diff' call and cache up to
        (when (and sequential
                   (not magit--refreshing-buffer-p)
                   (not orig)
-                  (magit-diff--lazy-batch-eligible-path-p file))
+                  (magit-diff--lazy-batch-eligible-path-p file)
+                  (or cached (not (file-directory-p file))))
          (let ((files (list file))
                (count 1)
                (rest (cdr tail)))
@@ -3746,7 +3777,8 @@ siblings in one `git diff' call and cache up to
                (if (and (eq (oref s type) 'file)
                         (oref s washer)
                         (not (oref s source))
-                        (magit-diff--lazy-batch-eligible-path-p (oref s value)))
+                        (magit-diff--lazy-batch-eligible-path-p (oref s value))
+                        (or cached (not (file-directory-p (oref s value)))))
                    (progn
                      (push (oref s value) files)
                      (setq count (1+ count)))
@@ -3923,38 +3955,57 @@ so pressing TAB remains retryable."
   (let ((entries (magit-diff--parse-raw-entries cached)))
     (if (not entries)
         (magit-cancel-section)
-      (pcase-dolist (`(,status ,submodule ,path1 ,path2) entries)
-        (let ((code (and (> (length status) 0) (aref status 0))))
-          (if (or submodule (memq code '(?U ?T nil)) (string-search "U" status))
-              (let ((ebeg (point)))
-                (magit--insert-diff nil
-                  "diff" (and cached "--cached")
-                  magit-buffer-diff-args "--no-prefix"
-                  "--" path1)
-                (when (and (> (point) (+ ebeg 1))
-                           (eq (char-before) ?\n)
-                           (eq (char-before (1- (point))) ?\n))
-                  (delete-char -1)))
-            (let* ((file (or path2 path1))
-                   (orig (and path2 (not (equal path1 path2)) path1))
-                   (status-str (pcase code
-                                 (?M "modified")
-                                 (?A "new file")
-                                 (?D "deleted")
-                                 (?R "renamed")
-                                 (?C "copied")
-                                 (_  "modified"))))
-              (magit-insert-section
-                  ( file file t
-                    :source orig)
-                (magit-insert-heading
-                  (magit-format-file 'diff file 'magit-diff-file-heading
-                                     status-str orig)
-                  "\n")
-                (let ((sec magit-insert-section--current))
-                  (magit-insert-section-body
-                    (magit-diff--wash-lazy-file sec cached file orig))
-                  (magit-diff--guard-lazy-washer sec)))))))
+      (let ((sub-fmt (and (seq-some #'cadr entries)
+                          (magit-diff--submodule-format))))
+        (pcase-dolist (`(,status ,submodule ,path1 ,path2) entries)
+          (let ((code (and (> (length status) 0) (aref status 0))))
+            (cond
+              ((magit-diff--pure-dirty-submodule-p
+                cached status submodule sub-fmt)
+               (let ((modified (eq (aref submodule 2) ?M))
+                     (untracked (eq (aref submodule 3) ?U)))
+                 (magit-insert-section (module path1)
+                   (magit-insert-heading
+                     (magit-format-file 'module path1 'magit-diff-file-heading
+                                        "modified")
+                     " ("
+                     (and modified "modified")
+                     (and modified untracked " and ")
+                     (and untracked "untracked")
+                     " content)"))))
+              ((or (and submodule (not (eq sub-fmt 'short)))
+                   (memq code '(?U ?T nil))
+                   (string-search "U" status))
+               (let ((ebeg (point)))
+                 (magit--insert-diff nil
+                   "diff" (and cached "--cached")
+                   magit-buffer-diff-args "--no-prefix"
+                   "--" path1)
+                 (when (and (> (point) (+ ebeg 1))
+                            (eq (char-before) ?\n)
+                            (eq (char-before (1- (point))) ?\n))
+                   (delete-char -1))))
+              (t
+               (let* ((file (or path2 path1))
+                      (orig (and path2 (not (equal path1 path2)) path1))
+                      (status-str (pcase code
+                                    (?M "modified")
+                                    (?A "new file")
+                                    (?D "deleted")
+                                    (?R "renamed")
+                                    (?C "copied")
+                                    (_  "modified"))))
+                 (magit-insert-section
+                     ( file file t
+                       :source orig)
+                   (magit-insert-heading
+                     (magit-format-file 'diff file 'magit-diff-file-heading
+                                        status-str orig)
+                     "\n")
+                   (let ((sec magit-insert-section--current))
+                     (magit-insert-section-body
+                       (magit-diff--wash-lazy-file sec cached file orig))
+                     (magit-diff--guard-lazy-washer sec)))))))))
       (insert ?\n))))
 
 (defun magit-insert-unstaged-changes ()

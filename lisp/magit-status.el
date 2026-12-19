@@ -262,19 +262,29 @@ the synchronous path."
   :type 'boolean)
 
 (defcustom magit-status-progressive-refresh nil
-  "Whether async `magit-status' refreshes paint tracked changes before untracked.
+  "Whether async `magit-status' refreshes paint tracked changes before slow scans.
 
 Only takes effect when `magit-status-async-refresh' is also
-non-nil and untracked files are enabled.  Phase 1 runs a fast
-lock-free `git status' with `-uno --no-renames' so Head, Staged,
-Unstaged, Stashes, and Logs render quickly without waiting for
-untracked directory traversal or rename detection.  Phase 2 then
-fetches untracked files (and exact rename status when staged
-additions and deletions coexist) in the background, redrawing
-only if the result changed."
+non-nil and either untracked files are enabled or the repository
+has populated submodules scanned for worktree dirtiness.  Phase 1
+runs a fast lock-free `git status' with `-uno --no-renames'
+\(and `--ignore-submodules=dirty' when submodules are present) so
+Head, Staged, Unstaged, submodule commit changes, Stashes, and
+Logs render quickly.  Phase 2 then fetches untracked files,
+parallel submodule worktree status, and exact rename status in
+the background, redrawing only if the result changed."
   :package-version '(magit . "4.3.0")
   :group 'magit-status
   :type 'boolean)
+
+(defcustom magit-status-submodule-parallel-jobs nil
+  "Maximum number of concurrent Git processes for submodule status scans.
+When nil, automatically chooses a bounded concurrency based on
+the number of available CPU cores (between 2 and 12)."
+  :package-version '(magit . "4.7.2")
+  :group 'magit-status
+  :type '(choice (const :tag "Automatic" nil)
+                 (integer :tag "Max concurrent jobs")))
 
 ;;; Commands
 
@@ -712,7 +722,8 @@ non-nil, fall back to a single `git rev-parse' invocation."
              (when-let ((ppos (magit-status--nth-space-end rec 8)))
                (let ((x (aref rec 2))
                      (y (aref rec 3))
-                     (sub (eq (aref rec 5) ?S))
+                     (sub (and (eq (aref rec 5) ?S)
+                               (substring rec 5 9)))
                      (path (substring rec ppos)))
                  (unless (eq x ?.)
                    (push (list (char-to-string x) sub path nil) staged))
@@ -725,7 +736,8 @@ non-nil, fall back to a single `git rev-parse' invocation."
                (when (and spos ppos)
                  (let ((x (aref rec 2))
                        (y (aref rec 3))
-                       (sub (eq (aref rec 5) ?S))
+                       (sub (and (eq (aref rec 5) ?S)
+                                 (substring rec 5 9)))
                        (xscore (substring rec spos ppos))
                        (path (substring rec (1+ ppos))))
                    (unless (eq x ?.)
@@ -735,7 +747,8 @@ non-nil, fall back to a single `git rev-parse' invocation."
             (?u
              (when-let ((ppos (magit-status--nth-space-end rec 10)))
                (let ((xy (substring rec 2 4))
-                     (sub (eq (aref rec 5) ?S))
+                     (sub (and (eq (aref rec 5) ?S)
+                               (substring rec 5 9)))
                      (path (substring rec ppos)))
                  (push (list xy sub path nil) staged)
                  (push (list xy sub path nil) unstaged))))))))
@@ -1045,55 +1058,203 @@ Return non-nil if OUT matches OID (and UPSTREAM when WANT-UP is non-nil)."
            (concat (car up-pair) "\0" (cdr up-pair)))))
       t)))
 
+(defun magit-status--submodule-parallel-jobs ()
+  "Return max concurrent Git processes for submodule scans."
+  (if (and (integerp magit-status-submodule-parallel-jobs)
+           (> magit-status-submodule-parallel-jobs 0))
+      magit-status-submodule-parallel-jobs
+    (max 2 (min 12 (if (fboundp 'num-processors) (num-processors) 4)))))
+
+(defun magit-status--submodule-scan-mode (ign-sub)
+  "Return submodule worktree scan mode for IGN-SUB: `none', `untracked', or nil."
+  (pcase ign-sub
+    ("--ignore-submodules=none" 'none)
+    ("--ignore-submodules=untracked" 'untracked)))
+
+(defun magit-status--parse-ls-files-submodules (output)
+  "Extract tracked submodule (mode 160000) paths from `ls-files -z --stage' OUTPUT."
+  (let (res)
+    (dolist (item (split-string output "\0" t))
+      (when (string-match "^160000 [0-9a-z]\\{40,\\} 0\t\\(.+\\)$" item)
+        (push (match-str 1 item) res)))
+    (nreverse res)))
+
+(defun magit-status--populated-submodules (top modules)
+  "Return subset of MODULES under TOP that have a populated `.git' entry."
+  (when (and top modules)
+    (let ((file-name-handler-alist nil)
+          res)
+      (dolist (m modules)
+        (when (file-exists-p
+               (expand-file-name ".git" (expand-file-name m top)))
+          (push m res)))
+      (nreverse res))))
+
+(defun magit-status--submodule-scan-specs (top modules scan-mode)
+  "Build parallel Git specs to check worktree dirtiness of MODULES under TOP."
+  (when (and top modules scan-mode)
+    (let* ((no-lock-gargs (cons "--no-optional-locks"
+                                magit-git-global-arguments))
+           (args (if (eq scan-mode 'untracked)
+                     '("status" "--porcelain=v2" "-z" "--no-renames"
+                       "-uno" "--ignore-submodules=untracked")
+                   '("status" "--porcelain=v2" "-z" "--no-renames"
+                     "--ignore-submodules=none")))
+           specs)
+      (dolist (m modules)
+        (let ((dir (file-name-as-directory (expand-file-name m top))))
+          (push (list (cons 'sub-scan m) args no-lock-gargs dir) specs)))
+      (nreverse specs))))
+
+(defun magit-status--parse-sub-dirty (output)
+  "Return (MOD-P . UNTRACKED-P) from a submodule's porcelain-v2 -z OUTPUT."
+  (when (and output (> (length output) 0))
+    (let ((records (split-string output "\0"))
+          has-mod has-unt)
+      (while (and records (not (and has-mod has-unt)))
+        (let ((rec (pop records)))
+          (when (> (length rec) 1)
+            (pcase (aref rec 0)
+              ((or ?1 ?u) (setq has-mod t))
+              (?2 (setq has-mod t) (pop records))
+              (?? (setq has-unt t))))))
+      (when (or has-mod has-unt)
+        (cons has-mod has-unt)))))
+
+(defun magit-status--extract-sub-dirty (v2)
+  "Extract ((MOD . (MOD-P . UNTRACKED-P)) ...) from V2's unstaged submodules."
+  (let (res)
+    (dolist (e (plist-get v2 :unstaged))
+      (pcase-let ((`(,_st ,sub ,p1 ,_p2) e))
+        (when (and (stringp sub) (= (length sub) 4) (eq (aref sub 0) ?S))
+          (let ((hm (eq (aref sub 2) ?M))
+                (hu (eq (aref sub 3) ?U)))
+            (when (or hm hu)
+              (push (cons p1 (cons hm hu)) res))))))
+    res))
+
+(defun magit-status--merge-submodule-dirty (base-v2 dirty-alist ign-sub &optional complete)
+  "Return a copy of BASE-V2 with submodule worktree DIRTY-ALIST merged in.
+DIRTY-ALIST maps submodule paths to (MOD-P . UNTRACKED-P)."
+  (let ((dirty-ht (make-hash-table :test #'equal))
+        (seen-unstaged (make-hash-table :test #'equal))
+        (new-staged nil)
+        (new-unstaged nil))
+    (dolist (pair dirty-alist)
+      (when (cdr pair)
+        (puthash (car pair) (cdr pair) dirty-ht)))
+    (dolist (e (plist-get base-v2 :staged))
+      (pcase-let* ((`(,st ,sub ,p1 ,p2) e)
+                   (d (and sub (gethash p1 dirty-ht))))
+        (if (and d (stringp sub) (= (length sub) 4))
+            (push (list st
+                        (format "S%c%c%c"
+                                (aref sub 1)
+                                (if (car d) ?M (aref sub 2))
+                                (if (cdr d) ?U (aref sub 3)))
+                        p1 p2)
+                  new-staged)
+          (push e new-staged))))
+    (dolist (e (plist-get base-v2 :unstaged))
+      (pcase-let* ((`(,st ,sub ,p1 ,p2) e)
+                   (d (and sub (gethash p1 dirty-ht))))
+        (when sub
+          (puthash p1 t seen-unstaged))
+        (if (and d (not (equal st "D")) (stringp sub) (= (length sub) 4))
+            (push (list st
+                        (format "S%c%c%c"
+                                (aref sub 1)
+                                (if (car d) ?M (aref sub 2))
+                                (if (cdr d) ?U (aref sub 3)))
+                        p1 p2)
+                  new-unstaged)
+          (push e new-unstaged))))
+    (maphash (lambda (mod d)
+               (unless (gethash mod seen-unstaged)
+                 (push (list "M"
+                             (format "S.%c%c"
+                                     (if (car d) ?M ?.)
+                                     (if (cdr d) ?U ?.))
+                             mod nil)
+                       new-unstaged)))
+             dirty-ht)
+    (setq new-staged (nreverse new-staged)
+          new-unstaged (sort (nreverse new-unstaged)
+                             (lambda (a b)
+                               (string< (magit-status--v2-entry-path a)
+                                        (magit-status--v2-entry-path b)))))
+    (let ((res (copy-sequence base-v2)))
+      (plist-put res :ignore-submodules ign-sub)
+      (plist-put res :complete (and complete t))
+      (plist-put res :staged new-staged)
+      (plist-put res :unstaged new-unstaged)
+      res)))
+
 (defun magit-status--prefetch-file-diff-specs (v2)
-  "Build parallel prefetch specs for visible lazy files or eager diffs."
+  "Build parallel prefetch specs for visible lazy files, eager entries, or diffs."
   (let* ((no-lit (remove "--literal-pathspecs" magit-git-global-arguments))
+         (gargs (if (any (##string-prefix-p "--color-moved" %)
+                         magit-buffer-diff-args)
+                    (append magit-diff--reset-non-color-moved no-lit)
+                  no-lit))
          (ita-arg (unless (seq-some (##string-prefix-p "-C" %)
                                     magit-buffer-diff-args)
                     "--ita-visible-in-index"))
          (specs nil))
     (cond
       ((magit-diff--use-lazy-file-diffs-p)
-       (when (and v2 magit-section-preserve-visibility
-                  magit-section-visibility-cache)
-         (pcase-dolist (`(,cached ,slot ,stype)
-                        '((nil :unstaged unstaged)
-                          (t   :staged   staged)))
-           (pcase-dolist (`(,status ,sub ,p1 ,p2) (plist-get v2 slot))
-             (let* ((code (and (> (length status) 0) (aref status 0)))
-                    (file (or p2 p1))
-                    (orig (and p2 (not (equal p1 p2)) p1)))
-               (when (and (not sub)
-                          (not (memq code '(?U ?T nil)))
-                          (not (string-search "U" status))
-                          (eq (cdr (assoc `((file . ,file) (,stype) (status))
-                                          magit-section-visibility-cache))
-                              'show))
-                 (let ((args (flatten-tree
-                              (list "diff" (and cached "--cached") ita-arg
-                                    magit-buffer-diff-args "--no-prefix" "--"
-                                    (if orig (list orig file) (list file))))))
-                   (push (list (cons 'git-insert args) args no-lit) specs))))))))
+       (when v2
+         (let* ((has-sub (or (seq-some #'cadr (plist-get v2 :unstaged))
+                             (seq-some #'cadr (plist-get v2 :staged))))
+                (sub-fmt (and has-sub (magit-diff--submodule-format)))
+                (want-vis (and magit-section-preserve-visibility
+                               magit-section-visibility-cache)))
+           (pcase-dolist (`(,cached ,slot ,stype)
+                          '((nil :unstaged unstaged)
+                            (t   :staged   staged)))
+             (pcase-dolist (`(,status ,sub ,p1 ,p2) (plist-get v2 slot))
+               (let* ((code (and (> (length status) 0) (aref status 0)))
+                      (file (or p2 p1))
+                      (orig (and p2 (not (equal p1 p2)) p1)))
+                 (cond
+                   ((magit-diff--pure-dirty-submodule-p
+                     cached status sub sub-fmt)
+                    nil)
+                   ((or (and sub (not (eq sub-fmt 'short)))
+                        (memq code '(?U ?T nil))
+                        (string-search "U" status))
+                    (let ((args (magit-diff--build-diff-args
+                                 "diff"
+                                 (flatten-tree
+                                  (list (and cached "--cached")
+                                        magit-buffer-diff-args "--no-prefix"
+                                        "--" p1)))))
+                      (push (list (cons 'git-insert args) args gargs) specs)))
+                   ((and want-vis
+                         (eq (cdr (assoc `((file . ,file) (,stype) (status))
+                                         magit-section-visibility-cache))
+                             'show))
+                    (let ((args (flatten-tree
+                                 (list "diff" (and cached "--cached") ita-arg
+                                       magit-buffer-diff-args "--no-prefix" "--"
+                                       (if orig (list orig file) (list file))))))
+                      (push (list (cons 'git-insert args) args no-lit) specs))))))))))
       (t
-       (let ((gargs (if (any (##string-prefix-p "--color-moved" %)
-                             magit-buffer-diff-args)
-                        (append magit-diff--reset-non-color-moved no-lit)
-                      no-lit)))
-         (when (and (memq 'magit-insert-unstaged-changes magit-status-sections-hook)
-                    (or (not v2) magit-buffer-diff-files (plist-get v2 :unstaged)))
-           (let ((args (magit-diff--build-diff-args
-                        "diff"
-                        (flatten-tree (list magit-buffer-diff-args "--no-prefix"
-                                            "--" magit-buffer-diff-files)))))
-             (push (list (cons 'git-insert args) args gargs) specs)))
-         (when (and (memq 'magit-insert-staged-changes magit-status-sections-hook)
-                    (or (not v2) magit-buffer-diff-files (plist-get v2 :staged)))
-           (let ((args (magit-diff--build-diff-args
-                        "diff"
-                        (flatten-tree (list "--cached" magit-buffer-diff-args
-                                            "--no-prefix" "--"
-                                            magit-buffer-diff-files)))))
-             (push (list (cons 'git-insert args) args gargs) specs))))))
+       (when (and (memq 'magit-insert-unstaged-changes magit-status-sections-hook)
+                  (or (not v2) magit-buffer-diff-files (plist-get v2 :unstaged)))
+         (let ((args (magit-diff--build-diff-args
+                      "diff"
+                      (flatten-tree (list magit-buffer-diff-args "--no-prefix"
+                                          "--" magit-buffer-diff-files)))))
+           (push (list (cons 'git-insert args) args gargs) specs)))
+       (when (and (memq 'magit-insert-staged-changes magit-status-sections-hook)
+                  (or (not v2) magit-buffer-diff-files (plist-get v2 :staged)))
+         (let ((args (magit-diff--build-diff-args
+                      "diff"
+                      (flatten-tree (list "--cached" magit-buffer-diff-args
+                                          "--no-prefix" "--"
+                                          magit-buffer-diff-files)))))
+           (push (list (cons 'git-insert args) args gargs) specs)))))
     specs))
 
 (defun magit-status--prefetch-plan-wave1 (&optional progressive)
@@ -1137,23 +1298,69 @@ Return nil if parallel prefetch cannot be used for the current buffer."
                                  'no)
                                 ((eq magit-status-show-untracked-files 'all) 'all)
                                 (t 'normal))))
-             (prog-active (and progressive
-                               (not (eq u-guess 'no))
-                               (memq 'magit-insert-untracked-files
-                                     magit-status-sections-hook)
-                               (magit-git-version>= "2.15.0")))
+             ;; Submodule discovery & parallel scan planning
+             (sub-scan-mode (and (magit-git-version>= "2.15.0")
+                                 (magit-status--submodule-scan-mode ign-sub)))
+             (gitmodules-file (and top (expand-file-name ".gitmodules" top)))
+             (gitmodules-stat (and sub-scan-mode gitmodules-file
+                                   (magit-status--file-stat gitmodules-file)))
+             (sub-stamp (and gitmodules-stat
+                             (list (magit-status--file-stat
+                                    (expand-file-name "index" gdir))
+                                   gitmodules-stat)))
+             (sub-hit-pair (and sub-stamp
+                                (equal sub-stamp
+                                       (plist-get pcache :submodules-stamp))
+                                (plist-member pcache :submodules-list)))
+             (sub-list-hit (and sub-hit-pair (cadr sub-hit-pair)))
+             (sub-populated-hit
+              (and sub-hit-pair
+                   (magit-status--populated-submodules top sub-list-hit)))
+             (sub-parallel-p
+              (and gitmodules-stat
+                   (if sub-hit-pair
+                       (if progressive
+                           (consp sub-populated-hit)
+                         (consp (cdr sub-populated-hit)))
+                     t)))
+             (prog-untracked (and progressive
+                                  (not (eq u-guess 'no))
+                                  (memq 'magit-insert-untracked-files
+                                        magit-status-sections-hook)
+                                  (magit-git-version>= "2.15.0")))
+             (prog-submodules (and progressive sub-parallel-p))
+             (prog-active (or prog-untracked prog-submodules))
              (prev-untracked
-              (and prog-active
+              (and prog-untracked
                    magit--status-last-v2
                    (eq (plist-get magit--status-last-v2 :untracked-mode) u-guess)
                    (plist-get magit--status-last-v2 :untracked)))
+             (prev-sub-dirty
+              (and prog-submodules
+                   magit--status-last-v2
+                   (equal (plist-get magit--status-last-v2 :ignore-submodules)
+                          ign-sub)
+                   (magit-status--extract-sub-dirty magit--status-last-v2)))
+             (no-lock-gargs (and (magit-git-version>= "2.15.0")
+                                 (cons "--no-optional-locks"
+                                       magit-git-global-arguments)))
              (status-spec
-              (if prog-active
-                  (list 'status
-                        (magit-status--porcelain-v2-args 'no ign-sub t t)
-                        (cons "--no-optional-locks" magit-git-global-arguments))
-                (list 'status
-                      (magit-status--porcelain-v2-args u-guess ign-sub t))))
+              (cond
+                (prog-active
+                 (list 'status
+                       (magit-status--porcelain-v2-args
+                        (if prog-untracked 'no u-guess)
+                        (if prog-submodules "--ignore-submodules=dirty" ign-sub)
+                        t t)
+                       no-lock-gargs))
+                (sub-parallel-p
+                 (list 'status
+                       (magit-status--porcelain-v2-args
+                        u-guess "--ignore-submodules=dirty" t)
+                       no-lock-gargs))
+                (t
+                 (list 'status
+                       (magit-status--porcelain-v2-args u-guess ign-sub t)))))
              (want-tags-hdr (memq 'magit-insert-tags-header magit-status-headers-hook))
              (want-stash (and (memq 'magit-insert-stashes magit-status-sections-hook)
                               (or (file-exists-p (expand-file-name "refs/stash" gdir))
@@ -1220,6 +1427,9 @@ Return nil if parallel prefetch cannot be used for the current buffer."
                (delq nil
                      (list (and (not cfg-hit) (list 'config cfg-args))
                            status-spec
+                           (and sub-parallel-p (not sub-hit-pair)
+                                (list 'submodules '("ls-files" "-z" "--stage")
+                                      no-lock-gargs))
                            (and want-tags-hdr (not desc-hit)
                                 (list 'desc-cur '("describe" "--long" "--tags")))
                            (and want-tags-hdr (not desc-hit)
@@ -1229,11 +1439,21 @@ Return nil if parallel prefetch cannot be used for the current buffer."
                            (and (not tags-hit)
                                 (list 'tags tags-args))))
                spec-log-specs)))
-        (list :gdir gdir
+        (list :top top
+              :gdir gdir
               :ign-sub ign-sub
               :u-guess u-guess
               :progressive prog-active
+              :prog-untracked prog-untracked
+              :prog-submodules prog-submodules
+              :sub-parallel-p sub-parallel-p
+              :sub-scan-mode sub-scan-mode
+              :sub-stamp sub-stamp
+              :sub-hit-pair sub-hit-pair
+              :sub-list-hit sub-list-hit
+              :sub-populated-hit sub-populated-hit
               :prev-untracked prev-untracked
+              :prev-sub-dirty prev-sub-dirty
               :cfg-args cfg-args
               :cfg-stamp cfg-stamp
               :cfg-hit cfg-hit
@@ -1257,10 +1477,19 @@ Return nil if parallel prefetch cannot be used for the current buffer."
   "Apply WAVE1 results (and persistent cache hits) from PLAN into refresh cache.
 Return (V2 . WAVE2-SPECS) where WAVE2-SPECS are any remaining queries to run."
   (let* ((pcache magit--status-persistent-cache)
+         (top (plist-get plan :top))
          (ign-sub (plist-get plan :ign-sub))
          (u-guess (plist-get plan :u-guess))
          (progressive (plist-get plan :progressive))
+         (prog-untracked (plist-get plan :prog-untracked))
+         (prog-submodules (plist-get plan :prog-submodules))
+         (sub-parallel-p (plist-get plan :sub-parallel-p))
+         (sub-scan-mode (plist-get plan :sub-scan-mode))
+         (sub-stamp (plist-get plan :sub-stamp))
+         (sub-hit-pair (plist-get plan :sub-hit-pair))
+         (sub-list (and sub-hit-pair (plist-get plan :sub-list-hit)))
          (prev-untracked (plist-get plan :prev-untracked))
+         (prev-sub-dirty (plist-get plan :prev-sub-dirty))
          (cfg-args (plist-get plan :cfg-args))
          (cfg-stamp (plist-get plan :cfg-stamp))
          (cfg-hit (plist-get plan :cfg-hit))
@@ -1281,6 +1510,7 @@ Return (V2 . WAVE2-SPECS) where WAVE2-SPECS are any remaining queries to run."
          (spec-results nil)
          (desc-cur-val nil) (desc-cur-set nil)
          (desc-next-val nil) (desc-next-set nil)
+         (base-v2 nil)
          (v2 nil))
     ;; Seed pre-validated Wave 1 persistent hits
     (when cfg-hit
@@ -1289,6 +1519,9 @@ Return (V2 . WAVE2-SPECS) where WAVE2-SPECS are any remaining queries to run."
     (when tags-hit
       (magit--refresh-cache-put
        (list default-directory 'magit-git-insert tags-args) tags-hit))
+    (when sub-hit-pair
+      (magit--refresh-cache-put
+       (list default-directory 'magit-list-module-paths) sub-list))
     ;; Process Wave 1 subprocess results
     (pcase-dolist (`(,key ,exit . ,out) wave1)
       (pcase key
@@ -1302,15 +1535,19 @@ Return (V2 . WAVE2-SPECS) where WAVE2-SPECS are any remaining queries to run."
                    (setq pcache (plist-put pcache :config-stamp cfg-stamp))
                    (setq pcache (plist-put pcache :config-val val)))
                (setq pcache (plist-put pcache :config-unusable t))))))
+        ('submodules
+         (when (zerop exit)
+           (setq sub-list (magit-status--parse-ls-files-submodules out))
+           (magit--refresh-cache-put
+            (list default-directory 'magit-list-module-paths) sub-list)
+           (when sub-stamp
+             (setq pcache (plist-put pcache :submodules-stamp sub-stamp))
+             (setq pcache (plist-put pcache :submodules-list sub-list)))))
         ('status
          (when (zerop exit)
-           (setq v2 (magit-status--parse-porcelain-v2
-                     out u-guess ign-sub progressive))
-           (when progressive
-             (plist-put v2 :untracked prev-untracked)
-             ;; Preserve OID for `magit-unstage-1', but mark incomplete until Phase 2.
-             (setq magit--status-last-v2 (copy-sequence v2)))
-           (magit-status--seed-porcelain-v2 v2)))
+           (setq base-v2 (magit-status--parse-porcelain-v2
+                          out u-guess ign-sub
+                          (or progressive sub-parallel-p)))))
         ('desc-cur
          (let ((val (and (zerop exit) (> (length out) 0)
                          (substring out 0 (string-search "\n" out)))))
@@ -1343,127 +1580,162 @@ Return (V2 . WAVE2-SPECS) where WAVE2-SPECS are any remaining queries to run."
                (setq pcache (plist-put pcache :tags-val val))))))
         ((pred consp)
          (push (cons key (cons exit out)) spec-results))))
-    ;; Remember actual untracked mode from config for future refreshes
-    (let ((actual-u (magit-status--untracked-mode)))
-      (setq magit--status-last-untracked-mode actual-u)
-      ;; In progressive Phase 1, match v2 :untracked-mode to ACTUAL-U so
-      ;; `magit-insert-untracked-files' never triggers a synchronous `ls-files'.
-      (when (and progressive v2)
-        (plist-put v2 :untracked-mode actual-u)
-        (when (eq actual-u 'no)
-          (plist-put v2 :untracked nil))))
-    ;; Validate cross-refresh hits & speculative logs against fresh v2
-    (let ((wave2-specs nil))
-      (if (not v2)
-          (setq magit--status-last-log-hint nil)
-        (let* ((oid (plist-get v2 :oid))
-               (upstream (plist-get v2 :upstream))
-               (ahead (plist-get v2 :ahead))
-               (behind (plist-get v2 :behind))
-               (stash-count (plist-get v2 :stash-count))
-               (ahead-state (cond ((and (integerp ahead) (> ahead 0)) 'pos)
-                                  ((eql ahead 0) 'zero)))
-               (behind-pos (and (integerp behind) (> behind 0)))
-               (want-up (and upstream
-                             (memq 'magit-insert-upstream-branch-header
-                                   magit-status-headers-hook)))
-               (actual-log-specs
-                (magit-status--prefetch-log-specs
-                 (and oid t) upstream ahead-state behind-pos))
-               (v2-sig (list oid upstream ahead behind)))
-          (setq wave2-specs (magit-status--prefetch-file-diff-specs v2))
-          (setq magit--status-last-log-hint
-                (list (and oid t) upstream ahead-state behind-pos))
-          ;; Validate / store stash cache against fresh v2 :stash-count
-          (cond
-            (stash-hit
-             (if (eql stash-count (plist-get pcache :stash-count))
-                 (magit--refresh-cache-put
-                  (list default-directory 'magit-git-insert stash-args)
-                  stash-hit)
-               (push (list 'stash stash-args) wave2-specs)))
-            ((and want-stash stash-stamp (plist-get pcache :stash-val))
-             (setq pcache (plist-put pcache :stash-count stash-count))))
-          ;; Validate / store describe cache against fresh v2 :oid
-          (cond
-            (desc-hit
-             (if (equal oid head-oid)
-                 (progn
+    ;; Finalize populated submodule list and Phase 1 display snapshot
+    (let* ((populated-subs
+            (and sub-parallel-p
+                 (if sub-hit-pair
+                     (plist-get plan :sub-populated-hit)
+                   (magit-status--populated-submodules top sub-list))))
+           (need-wave2-subs (and sub-parallel-p (not progressive) populated-subs)))
+      (plist-put plan :populated-subs populated-subs)
+      (when base-v2
+        (plist-put plan :base-v2 (copy-sequence base-v2))
+        (cond
+          (progressive
+           (setq v2 (if (and prog-submodules prev-sub-dirty populated-subs)
+                        (magit-status--merge-submodule-dirty
+                         base-v2 prev-sub-dirty ign-sub nil)
+                      (copy-sequence base-v2)))
+           (when prog-untracked
+             (plist-put v2 :untracked prev-untracked))
+           ;; Preserve OID for `magit-unstage-1', but mark incomplete until Phase 2.
+           (setq magit--status-last-v2 (copy-sequence v2))
+           (magit-status--seed-porcelain-v2 v2))
+          (need-wave2-subs
+           (setq v2 base-v2)
+           (magit-status--seed-porcelain-v2 v2))
+          (t
+           (plist-put base-v2 :complete t)
+           (setq v2 base-v2)
+           (magit-status--seed-porcelain-v2 v2))))
+      ;; Remember actual untracked mode from config for future refreshes
+      (let ((actual-u (magit-status--untracked-mode)))
+        (setq magit--status-last-untracked-mode actual-u)
+        ;; In progressive Phase 1, match v2 :untracked-mode to ACTUAL-U so
+        ;; `magit-insert-untracked-files' never triggers a synchronous `ls-files'.
+        (when (and progressive v2)
+          (plist-put v2 :untracked-mode actual-u)
+          (when (eq actual-u 'no)
+            (plist-put v2 :untracked nil))))
+      ;; Validate cross-refresh hits & speculative logs against fresh v2
+      (let ((wave2-specs nil))
+        (if (not v2)
+            (setq magit--status-last-log-hint nil)
+          (let* ((oid (plist-get v2 :oid))
+                 (upstream (plist-get v2 :upstream))
+                 (ahead (plist-get v2 :ahead))
+                 (behind (plist-get v2 :behind))
+                 (stash-count (plist-get v2 :stash-count))
+                 (ahead-state (cond ((and (integerp ahead) (> ahead 0)) 'pos)
+                                    ((eql ahead 0) 'zero)))
+                 (behind-pos (and (integerp behind) (> behind 0)))
+                 (want-up (and upstream
+                               (memq 'magit-insert-upstream-branch-header
+                                     magit-status-headers-hook)))
+                 (actual-log-specs
+                  (magit-status--prefetch-log-specs
+                   (and oid t) upstream ahead-state behind-pos))
+                 (v2-sig (list oid upstream ahead behind)))
+            (setq wave2-specs (magit-status--prefetch-file-diff-specs v2))
+            (when need-wave2-subs
+              (setq wave2-specs
+                    (nconc wave2-specs
+                           (magit-status--submodule-scan-specs
+                            top populated-subs sub-scan-mode))))
+            (setq magit--status-last-log-hint
+                  (list (and oid t) upstream ahead-state behind-pos))
+            ;; Validate / store stash cache against fresh v2 :stash-count
+            (cond
+              (stash-hit
+               (if (eql stash-count (plist-get pcache :stash-count))
                    (magit--refresh-cache-put
-                    (list default-directory 'magit-git-str
-                          '("describe" "--long" "--tags"))
-                    (plist-get pcache :desc-cur))
-                   (magit--refresh-cache-put
-                    (list default-directory 'magit-git-str
-                          '("describe" "--contains" "HEAD"))
-                    (plist-get pcache :desc-next)))
-               (push (list 'desc-cur '("describe" "--long" "--tags")) wave2-specs)
-               (push (list 'desc-next '("describe" "--contains" "HEAD")) wave2-specs)))
-            ((and want-tags-hdr desc-stamp desc-cur-set desc-next-set
-                  (equal oid head-oid))
-             (setq pcache (plist-put pcache :desc-stamp desc-stamp))
-             (setq pcache (plist-put pcache :desc-cur desc-cur-val))
-             (setq pcache (plist-put pcache :desc-next desc-next-val))))
-          ;; Validate persistent logs hit OR speculative Wave 1 logs
-          (if (and logs-hit (equal v2-sig logs-hit))
-              (progn
-                (when-let ((hdr-spec (seq-find (##eq (caar %) 'hdr-log)
-                                               actual-log-specs)))
-                  (let ((hdr-out (plist-get pcache :logs-hdr)))
-                    (unless (and hdr-out
-                                 (magit-status--seed-hdr-log
-                                  hdr-out oid upstream want-up))
-                      (push hdr-spec wave2-specs))))
-                (let ((cached-inserts (plist-get pcache :logs-inserts)))
-                  (dolist (spec actual-log-specs)
-                    (unless (eq (caar spec) 'hdr-log)
-                      (if-let ((entry (assoc (cdar spec) cached-inserts)))
-                          (magit--refresh-cache-put
-                           (list default-directory 'magit-git-insert (cdar spec))
-                           (cdr entry))
-                        (push spec wave2-specs))))))
-            ;; Persistent logs missed: validate Wave 1 speculative log results
-            (let ((spec-stale (not (and last-hint
-                                        (equal upstream (nth 1 last-hint)))))
-                  (new-hdr nil)
-                  (new-inserts nil)
-                  (all-logs-ok t))
-              (let ((hdr-spec (seq-find (##eq (caar %) 'hdr-log) actual-log-specs)))
-                (when hdr-spec
-                  (let ((res (and (not spec-stale)
-                                  (cdr (assoc (car hdr-spec) spec-results)))))
-                    (if (and res (zerop (car res))
-                             (magit-status--seed-hdr-log
-                              (cdr res) oid upstream want-up))
-                        (setq new-hdr (cdr res))
-                      (setq spec-stale t
-                            all-logs-ok nil)
-                      (push hdr-spec wave2-specs)))))
-              (dolist (spec actual-log-specs)
-                (unless (eq (caar spec) 'hdr-log)
-                  (let ((res (and (not spec-stale)
-                                  (cdr (assoc (car spec) spec-results)))))
-                    (if (and res (zerop (car res)))
-                        (progn
-                          (magit--refresh-cache-put
-                           (list default-directory 'magit-git-insert (cdar spec))
-                           res)
-                          (push (cons (cdar spec) res) new-inserts))
-                      (setq all-logs-ok nil)
-                      (push spec wave2-specs)))))
-              (plist-put plan :w1-hdr new-hdr)
-              (plist-put plan :w1-log-inserts new-inserts)
-              (when (and all-logs-ok logs-stamp (equal oid head-oid))
-                (setq pcache (plist-put pcache :logs-stamp logs-stamp))
-                (setq pcache (plist-put pcache :logs-v2-sig v2-sig))
-                (setq pcache (plist-put pcache :logs-hdr new-hdr))
-                (setq pcache (plist-put pcache :logs-inserts new-inserts)))))))
-      (setq magit--status-persistent-cache pcache)
-      (cons v2 wave2-specs))))
+                    (list default-directory 'magit-git-insert stash-args)
+                    stash-hit)
+                 (push (list 'stash stash-args) wave2-specs)))
+              ((and want-stash stash-stamp (plist-get pcache :stash-val))
+               (setq pcache (plist-put pcache :stash-count stash-count))))
+            ;; Validate / store describe cache against fresh v2 :oid
+            (cond
+              (desc-hit
+               (if (equal oid head-oid)
+                   (progn
+                     (magit--refresh-cache-put
+                      (list default-directory 'magit-git-str
+                            '("describe" "--long" "--tags"))
+                      (plist-get pcache :desc-cur))
+                     (magit--refresh-cache-put
+                      (list default-directory 'magit-git-str
+                            '("describe" "--contains" "HEAD"))
+                      (plist-get pcache :desc-next)))
+                 (push (list 'desc-cur '("describe" "--long" "--tags")) wave2-specs)
+                 (push (list 'desc-next '("describe" "--contains" "HEAD")) wave2-specs)))
+              ((and want-tags-hdr desc-stamp desc-cur-set desc-next-set
+                    (equal oid head-oid))
+               (setq pcache (plist-put pcache :desc-stamp desc-stamp))
+               (setq pcache (plist-put pcache :desc-cur desc-cur-val))
+               (setq pcache (plist-put pcache :desc-next desc-next-val))))
+            ;; Validate persistent logs hit OR speculative Wave 1 logs
+            (if (and logs-hit (equal v2-sig logs-hit))
+                (progn
+                  (when-let ((hdr-spec (seq-find (##eq (caar %) 'hdr-log)
+                                                 actual-log-specs)))
+                    (let ((hdr-out (plist-get pcache :logs-hdr)))
+                      (unless (and hdr-out
+                                   (magit-status--seed-hdr-log
+                                    hdr-out oid upstream want-up))
+                        (push hdr-spec wave2-specs))))
+                  (let ((cached-inserts (plist-get pcache :logs-inserts)))
+                    (dolist (spec actual-log-specs)
+                      (unless (eq (caar spec) 'hdr-log)
+                        (if-let ((entry (assoc (cdar spec) cached-inserts)))
+                            (magit--refresh-cache-put
+                             (list default-directory 'magit-git-insert (cdar spec))
+                             (cdr entry))
+                          (push spec wave2-specs))))))
+              ;; Persistent logs missed: validate Wave 1 speculative log results
+              (let ((spec-stale (not (and last-hint
+                                          (equal upstream (nth 1 last-hint)))))
+                    (new-hdr nil)
+                    (new-inserts nil)
+                    (all-logs-ok t))
+                (let ((hdr-spec (seq-find (##eq (caar %) 'hdr-log) actual-log-specs)))
+                  (when hdr-spec
+                    (let ((res (and (not spec-stale)
+                                    (cdr (assoc (car hdr-spec) spec-results)))))
+                      (if (and res (zerop (car res))
+                               (magit-status--seed-hdr-log
+                                (cdr res) oid upstream want-up))
+                          (setq new-hdr (cdr res))
+                        (setq spec-stale t
+                              all-logs-ok nil)
+                        (push hdr-spec wave2-specs)))))
+                (dolist (spec actual-log-specs)
+                  (unless (eq (caar spec) 'hdr-log)
+                    (let ((res (and (not spec-stale)
+                                    (cdr (assoc (car spec) spec-results)))))
+                      (if (and res (zerop (car res)))
+                          (progn
+                            (magit--refresh-cache-put
+                             (list default-directory 'magit-git-insert (cdar spec))
+                             res)
+                            (push (cons (cdar spec) res) new-inserts))
+                        (setq all-logs-ok nil)
+                        (push spec wave2-specs)))))
+                (plist-put plan :w1-hdr new-hdr)
+                (plist-put plan :w1-log-inserts new-inserts)
+                (when (and all-logs-ok logs-stamp (equal oid head-oid))
+                  (setq pcache (plist-put pcache :logs-stamp logs-stamp))
+                  (setq pcache (plist-put pcache :logs-v2-sig v2-sig))
+                  (setq pcache (plist-put pcache :logs-hdr new-hdr))
+                  (setq pcache (plist-put pcache :logs-inserts new-inserts)))))))
+        (setq magit--status-persistent-cache pcache)
+        (cons v2 wave2-specs)))))
 
 (defun magit-status--prefetch-finish-wave2 (plan v2 wave2)
-  "Apply WAVE2 results from PLAN and V2 into refresh and persistent caches."
+  "Apply WAVE2 results from PLAN and V2 into refresh and persistent caches.
+Return the updated V2 snapshot."
   (let* ((pcache magit--status-persistent-cache)
+         (ign-sub (plist-get plan :ign-sub))
          (oid (plist-get v2 :oid))
          (upstream (plist-get v2 :upstream))
          (ahead (plist-get v2 :ahead))
@@ -1479,7 +1751,9 @@ Return (V2 . WAVE2-SPECS) where WAVE2-SPECS are any remaining queries to run."
          (new-hdr (plist-get plan :w1-hdr))
          (new-log-inserts (copy-sequence (plist-get plan :w1-log-inserts)))
          (saw-log nil)
-         (log-failed nil))
+         (log-failed nil)
+         (saw-sub-scan nil)
+         (sub-dirty nil))
     (pcase-dolist (`(,key ,exit . ,out) wave2)
       (cond
         ((eq key 'stash)
@@ -1501,6 +1775,11 @@ Return (V2 . WAVE2-SPECS) where WAVE2-SPECS are any remaining queries to run."
           (list default-directory 'magit-git-str '("describe" "--contains" "HEAD"))
           (and (zerop exit) (> (length out) 0)
                (substring out 0 (string-search "\n" out)))))
+        ((and (consp key) (eq (car key) 'sub-scan))
+         (setq saw-sub-scan t)
+         (when (zerop exit)
+           (when-let ((d (magit-status--parse-sub-dirty out)))
+             (push (cons (cdr key) d) sub-dirty))))
         ((and (consp key) (eq (car key) 'hdr-log))
          (setq saw-log t)
          (if (and (zerop exit)
@@ -1518,13 +1797,19 @@ Return (V2 . WAVE2-SPECS) where WAVE2-SPECS are any remaining queries to run."
                    (push (cons args val) new-log-inserts)))
              (when (equal (car args) "log")
                (setq log-failed t)))))))
+    (when saw-sub-scan
+      (setq v2 (magit-status--merge-submodule-dirty
+                (or (plist-get plan :base-v2) v2)
+                sub-dirty ign-sub t))
+      (magit-status--seed-porcelain-v2 v2))
     ;; Populate persistent logs cache after a cold/invalidated Wave 2 log fetch
     (when (and saw-log (not log-failed) logs-stamp (equal oid head-oid))
       (setq pcache (plist-put pcache :logs-stamp logs-stamp))
       (setq pcache (plist-put pcache :logs-v2-sig (list oid upstream ahead behind)))
       (setq pcache (plist-put pcache :logs-hdr new-hdr))
       (setq pcache (plist-put pcache :logs-inserts new-log-inserts)))
-    (setq magit--status-persistent-cache pcache)))
+    (setq magit--status-persistent-cache pcache)
+    v2))
 
 (defun magit-status--prefetch-all ()
   "Prefetch independent read-only Git queries in parallel waves.
@@ -1539,8 +1824,10 @@ refreshes to a single `git status --porcelain=v2' invocation."
            (v2 (car after1))
            (w2-specs (cdr after1)))
       (when (and v2 w2-specs)
-        (magit-status--prefetch-finish-wave2
-         plan v2 (magit--run-git-parallel w2-specs)))
+        (setq v2 (magit-status--prefetch-finish-wave2
+                  plan v2
+                  (magit--run-git-parallel
+                   w2-specs (magit-status--submodule-parallel-jobs)))))
       v2)))
 
 (defvar magit--status-sync-refresh nil)
@@ -1560,70 +1847,157 @@ refreshes to a single `git status --porcelain=v2' invocation."
       (funcall fn))))
 
 (defun magit-status--start-progressive-slow-pass (buf gen cache plan v2)
-  "Launch Phase 2 background scan for untracked files (and renames if needed).
+  "Launch Phase 2 background scan for untracked files, submodules, and renames.
 Updates `magit--status-last-v2' to complete and redraws BUF only
 if the final file lists differ from Phase 1."
   (let* ((actual-u magit--status-last-untracked-mode)
+         (top (plist-get plan :top))
          (ign-sub (plist-get plan :ign-sub))
-         (staged (plist-get v2 :staged))
+         (prog-untracked (plist-get plan :prog-untracked))
+         (prog-submodules (plist-get plan :prog-submodules))
+         (populated-subs (plist-get plan :populated-subs))
+         (sub-scan-mode (plist-get plan :sub-scan-mode))
+         (base-v2 (or (plist-get plan :base-v2) v2))
+         (staged (plist-get base-v2 :staged))
          (has-del (seq-some (##equal (car %) "D") staged))
          (has-add (seq-some (##equal (car %) "A") staged))
          (need-full (and has-del has-add))
-         (no-lock-gargs (cons "--no-optional-locks" magit-git-global-arguments)))
-    (if (and (eq actual-u 'no) (not need-full))
+         (need-untracked
+          (and (not need-full)
+               (not (eq actual-u 'no))
+               (or prog-untracked
+                   (not (eq actual-u (plist-get plan :u-guess))))))
+         (sub-specs
+          (and prog-submodules populated-subs
+               (magit-status--submodule-scan-specs
+                top populated-subs sub-scan-mode)))
+         (no-lock-gargs (cons "--no-optional-locks" magit-git-global-arguments))
+         (slow-specs
+          (nconc
+           (delq nil
+                 (list
+                  (cond
+                    (need-full
+                     (list 'slow-full
+                           (magit-status--porcelain-v2-args
+                            actual-u
+                            (if prog-submodules "--ignore-submodules=dirty" ign-sub)
+                            t)
+                           no-lock-gargs))
+                    (need-untracked
+                     (list 'slow-untracked
+                           (delq nil
+                                 (list "ls-files" "--others" "--exclude-standard" "-z"
+                                       (unless (eq actual-u 'all) "--directory")
+                                       (unless (eq actual-u 'all) "--no-empty-directory")))
+                           no-lock-gargs)))))
+           sub-specs)))
+    (if (null slow-specs)
         (progn
           (plist-put v2 :complete t)
           (setq magit--status-last-v2 v2))
-      (let ((slow-spec
-             (if need-full
-                 (list 'slow-full
-                       (magit-status--porcelain-v2-args actual-u ign-sub t)
-                       no-lock-gargs)
-               (list 'slow-untracked
-                     (delq nil
-                           (list "ls-files" "--others" "--exclude-standard" "-z"
-                                 (unless (eq actual-u 'all) "--directory")
-                                 (unless (eq actual-u 'all) "--no-empty-directory")))
-                     no-lock-gargs))))
-        (setq magit-status--async-cancel
-              (magit--run-git-parallel-async
-               (list slow-spec)
-               (lambda (res)
-                 (when (and (buffer-live-p buf)
-                            (eql gen (buffer-local-value
-                                      'magit-status--async-gen buf)))
-                   (with-current-buffer buf
-                     (setq magit-status--async-cancel nil)
-                     (pcase-let ((`((,key ,exit . ,out)) res))
-                       (when (zerop exit)
-                         (let ((changed nil)
-                               (final-v2 nil))
-                           (pcase key
-                             ('slow-untracked
-                              (let ((new-u (split-string out "\0" t)))
-                                (setq changed (not (equal new-u (plist-get v2 :untracked))))
-                                (setq final-v2 (copy-sequence v2))
-                                (plist-put final-v2 :untracked new-u)
-                                (plist-put final-v2 :complete t)))
-                             ('slow-full
-                              (setq final-v2
+      (setq magit-status--async-cancel
+            (magit--run-git-parallel-async
+             slow-specs
+             (lambda (res)
+               (when (and (buffer-live-p buf)
+                          (eql gen (buffer-local-value
+                                    'magit-status--async-gen buf)))
+                 (with-current-buffer buf
+                   (setq magit-status--async-cancel nil)
+                   (let ((cur-v2 nil)
+                         (new-u nil)
+                         (saw-u nil)
+                         (sub-dirty nil)
+                         (failed nil))
+                     (pcase-dolist (`(,key ,exit . ,out) res)
+                       (cond
+                         ((eq key 'slow-full)
+                          (if (zerop exit)
+                              (setq cur-v2
                                     (magit-status--parse-porcelain-v2
                                      out actual-u ign-sub))
-                              (setq changed
-                                    (not (and (equal (plist-get final-v2 :untracked)
-                                                     (plist-get v2 :untracked))
-                                              (equal (plist-get final-v2 :staged)
-                                                     (plist-get v2 :staged))
-                                              (equal (plist-get final-v2 :unstaged)
-                                                     (plist-get v2 :unstaged)))))))
-                           (when final-v2
-                             (let ((magit--refresh-cache cache))
-                               (magit-status--seed-porcelain-v2 final-v2))
-                             (when changed
-                               (let ((magit--refresh-cache cache)
-                                     (magit--status-sync-refresh t)
-                                     (magit--status-prefetch-already-done t))
-                                 (magit-refresh-buffer nil))))))))))))))))
+                            (setq failed t)))
+                         ((eq key 'slow-untracked)
+                          (if (zerop exit)
+                              (setq saw-u t
+                                    new-u (split-string out "\0" t))
+                            (setq failed t)))
+                         ((and (consp key) (eq (car key) 'sub-scan))
+                          (when (zerop exit)
+                            (when-let ((d (magit-status--parse-sub-dirty out)))
+                              (push (cons (cdr key) d) sub-dirty))))))
+                     (unless failed
+                       (unless cur-v2
+                         (setq cur-v2 (copy-sequence base-v2))
+                         (plist-put cur-v2 :untracked-mode actual-u)
+                         (cond
+                           (saw-u (plist-put cur-v2 :untracked new-u))
+                           ((eq actual-u 'no) (plist-put cur-v2 :untracked nil))))
+                       (let* ((final-v2
+                               (if sub-specs
+                                   (magit-status--merge-submodule-dirty
+                                    cur-v2 sub-dirty ign-sub t)
+                                 (plist-put cur-v2 :ignore-submodules ign-sub)
+                                 (plist-put cur-v2 :complete t)
+                                 cur-v2))
+                              (changed
+                               (not (and (equal (plist-get final-v2 :untracked)
+                                                (plist-get v2 :untracked))
+                                         (equal (plist-get final-v2 :staged)
+                                                (plist-get v2 :staged))
+                                         (equal (plist-get final-v2 :unstaged)
+                                                (plist-get v2 :unstaged))))))
+                         (let ((magit--refresh-cache cache))
+                           (magit-status--seed-porcelain-v2 final-v2))
+                         (when changed
+                           ;; Drop only diff entries that may have become stale
+                           ;; between Phase 1 and Phase 2.
+                           (when (and (consp cache) (hash-table-p (cdr cache))
+                                      (or (not (equal (plist-get final-v2 :staged)
+                                                      (plist-get v2 :staged)))
+                                          (not (equal (plist-get final-v2 :unstaged)
+                                                      (plist-get v2 :unstaged)))))
+                             (let ((ht (cdr cache))
+                                   (lazy-p (magit-diff--use-lazy-file-diffs-p)))
+                               (if (not lazy-p)
+                                   (maphash
+                                    (lambda (k _v)
+                                      (when (and (consp k)
+                                                 (consp (cdr k))
+                                                 (eq (cadr k) 'magit-git-insert)
+                                                 (consp (cddr k))
+                                                 (consp (caddr k))
+                                                 (equal (car (caddr k)) "diff"))
+                                        (remhash k ht)))
+                                    ht)
+                                 (let ((changed-paths (make-hash-table :test #'equal)))
+                                   (dolist (slot '(:staged :unstaged))
+                                     (let ((old-map (make-hash-table :test #'equal)))
+                                       (dolist (e (plist-get v2 slot))
+                                         (puthash (magit-status--v2-entry-path e) e old-map))
+                                       (dolist (e (plist-get final-v2 slot))
+                                         (let ((p (magit-status--v2-entry-path e)))
+                                           (unless (equal e (gethash p old-map))
+                                             (puthash p t changed-paths))))))
+                                   (when (> (hash-table-count changed-paths) 0)
+                                     (maphash
+                                      (lambda (k _v)
+                                        (when (and (consp k)
+                                                   (consp (cdr k))
+                                                   (eq (cadr k) 'magit-git-insert)
+                                                   (consp (cddr k))
+                                                   (consp (caddr k))
+                                                   (equal (car (caddr k)) "diff")
+                                                   (seq-some (##gethash % changed-paths)
+                                                             (cdr (member "--" (caddr k)))))
+                                          (remhash k ht)))
+                                      ht))))))
+                           (let ((magit--refresh-cache cache)
+                                 (magit--status-sync-refresh t)
+                                 (magit--status-prefetch-already-done t))
+                             (magit-refresh-buffer nil)))))))))
+             (magit-status--submodule-parallel-jobs))))))
 
 (defun magit-status--try-async-refresh (created initial-section select-section)
   "Start a non-blocking async prefetch and redraw for `magit-status-mode'.
@@ -1698,9 +2072,12 @@ Return non-nil if an async refresh was started, nil to fall back to sync."
                                                          buf)))
                                           (with-current-buffer buf
                                             (let ((magit--refresh-cache cache))
-                                              (magit-status--prefetch-finish-wave2
-                                               plan v2 w2-res))
-                                            (funcall apply-redraw v2))))))
+                                              (setq v2
+                                                    (or (magit-status--prefetch-finish-wave2
+                                                         plan v2 w2-res)
+                                                        v2)))
+                                            (funcall apply-redraw v2))))
+                                      (magit-status--submodule-parallel-jobs)))
                              (funcall apply-redraw v2))))))))
             t))))))
 
@@ -1753,7 +2130,7 @@ Return non-nil if an async refresh was started, nil to fall back to sync."
 (defun magit-status--can-scope-incremental-p (last-v2 files untracked-mode ign-sub)
   "Return non-nil if FILES can be refreshed via path-scoped `git status'.
 Falls back to a full incremental scan for directories, renames,
-conflicts, submodules, or potential staged rename pairs."
+conflicts, or potential staged rename pairs."
   (when (and last-v2
              (plist-get last-v2 :complete)
              (eq (plist-get last-v2 :untracked-mode) untracked-mode)
@@ -1788,16 +2165,16 @@ conflicts, submodules, or potential staged rename pairs."
                    (setq ok nil))))
               ((gethash u files-ht)
                (setq file-may-add t))))))
-      ;; Check staged/unstaged entries for renames, conflicts, submodules,
+      ;; Check staged/unstaged entries for renames, conflicts,
       ;; and potential rename partners.
       (when ok
         (dolist (e staged)
           (when ok
-            (pcase-let ((`(,st ,sub ,p1 ,p2) e))
+            (pcase-let ((`(,st ,_sub ,p1 ,p2) e))
               (let ((in-set (or (gethash p1 files-ht)
                                 (and p2 (gethash p2 files-ht)))))
                 (cond
-                  ((and in-set (or p2 sub (string-search "U" st)))
+                  ((and in-set (or p2 (string-search "U" st)))
                    (setq ok nil))
                   ((not in-set)
                    (when (equal st "D") (setq staged-has-del t))
@@ -1807,10 +2184,10 @@ conflicts, submodules, or potential staged rename pairs."
                    (when (equal st "A") (setq file-may-add t))))))))
         (dolist (e unstaged)
           (when ok
-            (pcase-let ((`(,st ,sub ,p1 ,p2) e))
+            (pcase-let ((`(,st ,_sub ,p1 ,p2) e))
               (when (or (gethash p1 files-ht)
                         (and p2 (gethash p2 files-ht)))
-                (if (or p2 sub (string-search "U" st))
+                (if (or p2 (string-search "U" st))
                     (setq ok nil)
                   (when (equal st "D") (setq file-may-del t))
                   (when (equal st "A") (setq file-may-add t)))))))
@@ -1821,7 +2198,7 @@ conflicts, submodules, or potential staged rename pairs."
 
 (defun magit-status--merge-scoped-v2 (last-v2 scoped-v2 files)
   "Patch LAST-V2 with path-scoped SCOPED-V2 results for FILES.
-Return updated complete v2 plist, or nil if a rename/conflict/submodule
+Return updated complete v2 plist, or nil if a rename/conflict
 requires falling back to a full status scan."
   (let ((ok t)
         (files-ht (make-hash-table :test #'equal))
@@ -1832,14 +2209,14 @@ requires falling back to a full status scan."
     (dolist (f files)
       (puthash f t files-ht))
     (dolist (e (plist-get scoped-v2 :staged))
-      (pcase-let ((`(,st ,sub ,_p1 ,p2) e))
-        (when (or p2 sub (string-search "U" st))
+      (pcase-let ((`(,st ,_sub ,_p1 ,p2) e))
+        (when (or p2 (string-search "U" st))
           (setq ok nil))
         (when (equal st "D") (setq new-staged-del t))
         (when (equal st "A") (setq new-staged-add t))))
     (dolist (e (plist-get scoped-v2 :unstaged))
-      (pcase-let ((`(,st ,sub ,_p1 ,p2) e))
-        (when (or p2 sub (string-search "U" st))
+      (pcase-let ((`(,st ,_sub ,_p1 ,p2) e))
+        (when (or p2 (string-search "U" st))
           (setq ok nil))))
     (when (and ok (or new-staged-del new-staged-add))
       (dolist (e (plist-get last-v2 :staged))
@@ -1921,22 +2298,51 @@ changed paths and `magit--status-last-v2' is complete, query only
 those paths in O(1) time and patch the cached snapshot in place."
   (when (and (not (magit-bare-repo-p))
              (magit-git-version>= "2.15.0"))
-    (let* ((ign-sub (seq-find (##string-prefix-p "--ignore-submodules=" %)
+    (let* ((info magit--status-repo-info)
+           (top (nth 1 info))
+           (gdir (nth 2 info))
+           (pcache magit--status-persistent-cache)
+           (ign-sub (seq-find (##string-prefix-p "--ignore-submodules=" %)
                               magit-buffer-diff-args))
            (scoped-files
             (and (magit-status--can-scope-incremental-p
                   magit--status-last-v2 magit--incremental-stage-files
                   untracked-mode ign-sub)
                  magit--incremental-stage-files))
+           (sub-scan-mode (and (not scoped-files)
+                               (not (file-remote-p default-directory))
+                               (magit-status--submodule-scan-mode ign-sub)))
+           (sub-stamp (and sub-scan-mode top gdir
+                           (let ((gm (magit-status--file-stat
+                                      (expand-file-name ".gitmodules" top))))
+                             (and gm (list (magit-status--file-stat
+                                            (expand-file-name "index" gdir))
+                                           gm)))))
+           (sub-hit-pair (and sub-stamp
+                              (equal sub-stamp
+                                     (plist-get pcache :submodules-stamp))
+                              (plist-member pcache :submodules-list)))
+           (populated-subs
+            (and sub-hit-pair
+                 (magit-status--populated-submodules top (cadr sub-hit-pair))))
+           (use-sub-parallel (and (not scoped-files)
+                                  (consp (cdr populated-subs))))
            (status-args (magit-status--porcelain-v2-args
-                         untracked-mode ign-sub nil nil scoped-files))
+                         untracked-mode
+                         (if use-sub-parallel "--ignore-submodules=dirty" ign-sub)
+                         nil nil scoped-files))
            (no-lock-gargs (cons "--no-optional-locks"
                                 magit-git-global-arguments))
            (no-lit (remove "--literal-pathspecs" magit-git-global-arguments))
            (ita-arg (unless (seq-some (##string-prefix-p "-C" %)
                                       magit-buffer-diff-args)
                       "--ita-visible-in-index"))
-           (specs (list (list 'status status-args no-lock-gargs))))
+           (specs (nconc (list (list 'status status-args no-lock-gargs))
+                         (and use-sub-parallel
+                              (magit-status--submodule-scan-specs
+                               top populated-subs sub-scan-mode))))
+           (final-v2 nil)
+           (sub-dirty nil))
       (cond
         ((magit-diff--use-lazy-file-diffs-p)
          (when (and magit-section-preserve-visibility
@@ -1969,41 +2375,84 @@ those paths in O(1) time and patch the cached snapshot in place."
                                              magit-buffer-diff-files)))))
              (push (list (cons 'git-insert uargs) uargs gargs) specs)
              (push (list (cons 'git-insert sargs) sargs gargs) specs)))))
-      (pcase-dolist (`(,key ,exit . ,out) (magit--run-git-parallel specs))
-        (cond
-          ((eq key 'status)
-           (when (zerop exit)
-             (let ((parsed (magit-status--parse-porcelain-v2
-                            out untracked-mode ign-sub)))
-               (if scoped-files
-                   (if-let ((merged (magit-status--merge-scoped-v2
-                                     magit--status-last-v2 parsed scoped-files)))
-                       (progn
-                         (setq magit--status-last-v2 merged)
-                         (magit--refresh-cache-put
-                          (list default-directory 'magit-porcelain-v2)
-                          merged))
-                     ;; Fallback: scoped result detected rename/conflict
-                     (let* ((full-args (magit-status--porcelain-v2-args
-                                        untracked-mode ign-sub nil))
-                            (full-res (car (magit--run-git-parallel
-                                            (list (list 'status full-args
-                                                        no-lock-gargs))))))
-                       (when (and full-res (zerop (cadr full-res)))
-                         (let ((full-v2 (magit-status--parse-porcelain-v2
-                                         (cddr full-res) untracked-mode ign-sub)))
-                           (magit-status--update-last-v2-files full-v2)
-                           (magit--refresh-cache-put
-                            (list default-directory 'magit-porcelain-v2)
-                            full-v2)))))
-                 (magit-status--update-last-v2-files parsed)
+      (let ((raw-status nil))
+        (pcase-dolist (`(,key ,exit . ,out)
+                       (magit--run-git-parallel
+                        specs (magit-status--submodule-parallel-jobs)))
+          (cond
+            ((eq key 'status)
+             (when (zerop exit)
+               (setq raw-status out)))
+            ((and (consp key) (eq (car key) 'sub-scan))
+             (when (zerop exit)
+               (when-let ((d (magit-status--parse-sub-dirty out)))
+                 (push (cons (cdr key) d) sub-dirty))))
+            ((and (consp key) (eq (car key) 'git-insert) (zerop exit))
+             (magit--refresh-cache-put
+              (list default-directory 'magit-git-insert (cdr key))
+              (cons exit out)))))
+        (when raw-status
+          (let ((parsed (magit-status--parse-porcelain-v2
+                         raw-status untracked-mode ign-sub)))
+            (cond
+              (scoped-files
+               (if-let ((merged (magit-status--merge-scoped-v2
+                                 magit--status-last-v2 parsed scoped-files)))
+                   (progn
+                     (setq final-v2 merged
+                           magit--status-last-v2 merged)
+                     (magit--refresh-cache-put
+                      (list default-directory 'magit-porcelain-v2)
+                      merged))
+                 ;; Fallback: scoped result detected rename/conflict
+                 (let* ((full-args (magit-status--porcelain-v2-args
+                                    untracked-mode ign-sub nil))
+                        (full-res (car (magit--run-git-parallel
+                                        (list (list 'status full-args
+                                                    no-lock-gargs))))))
+                   (when (and full-res (zerop (cadr full-res)))
+                     (let ((full-v2 (magit-status--parse-porcelain-v2
+                                     (cddr full-res) untracked-mode ign-sub)))
+                       (setq final-v2 full-v2)
+                       (magit-status--update-last-v2-files full-v2)
+                       (magit--refresh-cache-put
+                        (list default-directory 'magit-porcelain-v2)
+                        full-v2))))))
+              (use-sub-parallel
+               (let ((merged (magit-status--merge-submodule-dirty
+                              parsed sub-dirty ign-sub t)))
+                 (setq final-v2 merged)
+                 (magit-status--update-last-v2-files merged)
                  (magit--refresh-cache-put
                   (list default-directory 'magit-porcelain-v2)
-                  parsed)))))
-          ((and (consp key) (eq (car key) 'git-insert) (zerop exit))
-           (magit--refresh-cache-put
-            (list default-directory 'magit-git-insert (cdr key))
-            (cons exit out))))))))
+                  merged)))
+              (t
+               (setq final-v2 parsed)
+               (magit-status--update-last-v2-files parsed)
+               (magit--refresh-cache-put
+                (list default-directory 'magit-porcelain-v2)
+                parsed))))))
+      ;; Prefetch any uncached eager diffs (e.g. `diff.submodule=log' commits)
+      ;; in parallel so rendering executes 0 serial sync `git diff' calls.
+      (when (and final-v2 (magit-diff--use-lazy-file-diffs-p))
+        (let ((extra-specs
+               (seq-filter
+                (lambda (spec)
+                  (and (consp (car spec))
+                       (eq (caar spec) 'git-insert)
+                       (eq (magit--refresh-cache-get
+                            (list default-directory 'magit-git-insert (cdar spec))
+                            'magit--prefetch-miss)
+                           'magit--prefetch-miss)))
+                (magit-status--prefetch-file-diff-specs final-v2))))
+          (when extra-specs
+            (pcase-dolist (`(,key ,exit . ,out)
+                           (magit--run-git-parallel
+                            extra-specs (magit-status--submodule-parallel-jobs)))
+              (when (and (consp key) (eq (car key) 'git-insert) (zerop exit))
+                (magit--refresh-cache-put
+                 (list default-directory 'magit-git-insert (cdr key))
+                 (cons exit out))))))))))
 
 (defun magit-status--refresh-file-sections-incrementally ()
   "Refresh only `untracked', `unstaged', and `staged' sections in place.
@@ -2026,9 +2475,6 @@ fall back to a full `magit-refresh-buffer'."
             ((memq type magit-status--blocking-section-types)
              (setq ok nil))
             ((memq type magit-status--file-section-types)
-             (when (seq-some (##eq (oref % type) 'module)
-                             (oref child children))
-               (setq ok nil))
              (pcase state
                ('before (setq state 'in) (push child old-file-secs))
                ('in     (push child old-file-secs))
